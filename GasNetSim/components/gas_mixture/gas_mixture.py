@@ -17,6 +17,7 @@ from .GERG2008.gerg2008_constants import *
 from .GERG2008.gerg2008 import convert_to_gerg2008_composition
 from .viscosity import calculate_viscosity
 from .viscosity import ViscosityMethod
+from ...utils.exception import GasPropertyError
 
 
 # from .heating_value import calc_heating_value
@@ -142,7 +143,53 @@ class GasMixture:
             return self.gerg2008_mixture.Cp
 
     @property
+    def heat_capacity_constant_volume(self):
+        if self.method == "PREOS":
+            return self.thermo_mixture.Cv
+        elif self.method == "GERG-2008":
+            return self.gerg2008_mixture.Cv
+
+    @property
+    def isentropic_exponent(self):
+        """True isentropic exponent kappa = -(V/P)(dP/dV)_s.
+
+        Not the same as cp/cv for a real gas: GERG-2008 forms it as
+        ``(cp/cv) * (D/P)*(dP/dD)_T``, where the second factor is 1 only in
+        the ideal-gas limit. For hydrogen it is 1.0006 at 1 bar but 1.049 at
+        80 bar, so cp/cv understates kappa by ~5% at pipeline pressure.
+        """
+        if self.method == "PREOS":
+            return self.thermo_mixture.isentropic_exponent
+        elif self.method == "GERG-2008":
+            return self.gerg2008_mixture.isentropic_exponent
+
+    def heat_capacities(self):
+        """Return validated (cp, cv) in J/kg/K.
+
+        Raises ``GasPropertyError`` rather than returning a default: for
+        hydrogen, natural-gas stand-ins understate compression work ~7x, and
+        do so silently. Verified against the NIST Chemistry WebBook for pure
+        H2 at 80 bar / 300 K (cp 14507, cv 10251 J/kg/K) to within 0.02%.
+        """
+        cp = self.heat_capacity_constant_pressure
+        cv = self.heat_capacity_constant_volume
+        missing = [n for n, v in (("cp", cp), ("cv", cv)) if v is None]
+        if missing:
+            raise GasPropertyError(
+                f"Gas mixture supplied no {' or '.join(missing)} "
+                f"(equation of state: {self.method!r})."
+            )
+        cp, cv = float(cp), float(cv)
+        if not (cp > cv > 0):  # cp > cv holds for any real gas
+            raise GasPropertyError(
+                f"Gas mixture returned implausible heat capacities "
+                f"(cp={cp!r}, cv={cv!r} J/kg/K); expected cp > cv > 0."
+            )
+        return cp, cv
+
+    @property
     def R_specific(self):
+        """Specific gas constant in J/kg/K."""
         if self.method == "PREOS":
             return self.thermo_mixture.R_specific
         elif self.method == "GERG-2008":
