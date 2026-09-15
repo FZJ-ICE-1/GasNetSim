@@ -16,3 +16,13 @@ class FileNameError(Exception):
 
 class ZeroFlowError(Exception):
     pass
+
+
+class GasPropertyError(Exception):
+    """A gas mixture cannot supply a property that a calculation needs.
+
+    Deliberately has no fallback behind it: substituting a default (natural-gas
+    heat capacities, an 0.8 kg/Sm3 standard density) yields a plausible-looking
+    number that is off by ~7x for hydrogen, and off silently.
+    """
+    pass
