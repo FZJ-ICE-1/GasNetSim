@@ -868,7 +868,7 @@ def PropertiesGERG_numba(T, P, x):
         Kappa,
         molar_mass * P / Z / RT,
         molar_mass / air_molar_mass,
-        R / molar_mass,
+        R * 1000 / molar_mass,  # J/kg/K: molar_mass is g/mol
     )
 
 
@@ -1004,4 +1004,4 @@ def molar_mass_ratio_numba(x):
 def specific_gas_constant_numba(x):
     R = RGERG
     molar_mass = molar_mass_numba(x)
-    return R / molar_mass
+    return R * 1000 / molar_mass  # J/kg/K: molar_mass is g/mol
