@@ -292,8 +292,8 @@ class GasMixtureGERG2008:
         # self.entropy = 0
         # self.Cv_molar = 0  # molar isochoric heat capacity [J/mol-K]
         # self.Cp_molar = 0  # molar isobaric heat capacity [J/mol-K]
-        # self.Cp = 0  # isochoric heat capacity [J/kg-K]
-        # self.Cv = 0  # isobaric heat capacity [J/kg-K]
+        # self.Cv = 0  # isochoric heat capacity [J/kg-K]
+        # self.Cp = 0  # isobaric heat capacity [J/kg-K]
         # self.c = 0  # speed of sound [m/s]
         # self.gibbs_energy = 0  # Gibbs energy [J/mol]
         #
@@ -327,8 +327,8 @@ class GasMixtureGERG2008:
             self.entropy = properties[8]
             self.Cv_molar = properties[9]  # molar isochoric heat capacity [J/mol-K]
             self.Cp_molar = properties[10]  # molar isobaric heat capacity [J/mol-K]
-            self.Cp = properties[12]  # isochoric heat capacity [J/kg-K]
-            self.Cv = properties[11]  # isobaric heat capacity [J/kg-K]
+            self.Cv = properties[11]  # isochoric heat capacity [J/kg-K]
+            self.Cp = properties[12]  # isobaric heat capacity [J/kg-K]
             self.c = properties[13]  # speed of sound [m/s]
             self.gibbs_energy = properties[14]  # Gibbs energy [J/mol]
 
@@ -391,7 +391,7 @@ class GasMixtureGERG2008:
         else:
             self.PropertiesGERG()
             self.standard_density = (
-                self.rho * self.T / self.P / 1e3 * atm / self.ref_temp_props_K
+                self.rho * self.T / self.P / 1e3 * atm / self.ref_temp_props_K * self.Z
             )  # TODO: define global constants
 
             self.HHV_J_per_m3 = self.CalculateHeatingValue(
@@ -803,7 +803,7 @@ class GasMixtureGERG2008:
         self.isentropic_exponent = Kappa  # Isentropic exponent
         self.rho = self.MolarMass * self.P / Z / RT  # density [kg/m3]
         self.SG = self.MolarMass / air_molar_mass
-        self.R_specific = R / self.MolarMass
+        self.R_specific = R * 1000 / self.MolarMass  # Conver to [J/kg/K]
 
     def Alpha0GERG(self):
         """
