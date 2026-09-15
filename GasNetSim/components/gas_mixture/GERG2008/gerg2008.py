@@ -803,7 +803,7 @@ class GasMixtureGERG2008:
         self.isentropic_exponent = Kappa  # Isentropic exponent
         self.rho = self.MolarMass * self.P / Z / RT  # density [kg/m3]
         self.SG = self.MolarMass / air_molar_mass
-        self.R_specific = R * 1000 / self.MolarMass  # Conver to [J/kg/K]
+        self.R_specific = R * 1000 / self.MolarMass  # J/(kg*K)
 
     def Alpha0GERG(self):
         """
