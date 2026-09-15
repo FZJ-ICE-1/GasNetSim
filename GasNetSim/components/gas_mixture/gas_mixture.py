@@ -153,10 +153,8 @@ class GasMixture:
     def isentropic_exponent(self):
         """True isentropic exponent kappa = -(V/P)(dP/dV)_s.
 
-        Not the same as cp/cv for a real gas: GERG-2008 forms it as
-        ``(cp/cv) * (D/P)*(dP/dD)_T``, where the second factor is 1 only in
-        the ideal-gas limit. For hydrogen it is 1.0006 at 1 bar but 1.049 at
-        80 bar, so cp/cv understates kappa by ~5% at pipeline pressure.
+        For a real gas this generally differs from the heat-capacity ratio
+        cp/cv.
         """
         if self.method == "PREOS":
             return self.thermo_mixture.isentropic_exponent
@@ -166,10 +164,8 @@ class GasMixture:
     def heat_capacities(self):
         """Return validated (cp, cv) in J/kg/K.
 
-        Raises ``GasPropertyError`` rather than returning a default: for
-        hydrogen, natural-gas stand-ins understate compression work ~7x, and
-        do so silently. Verified against the NIST Chemistry WebBook for pure
-        H2 at 80 bar / 300 K (cp 14507, cv 10251 J/kg/K) to within 0.02%.
+        Raises ``GasPropertyError`` if either value is missing or outside the
+        expected range cp > cv > 0.
         """
         cp = self.heat_capacity_constant_pressure
         cv = self.heat_capacity_constant_volume
@@ -180,7 +176,7 @@ class GasMixture:
                 f"(equation of state: {self.method!r})."
             )
         cp, cv = float(cp), float(cv)
-        if not (cp > cv > 0):  # cp > cv holds for any real gas
+        if not (cp > cv > 0):
             raise GasPropertyError(
                 f"Gas mixture returned implausible heat capacities "
                 f"(cp={cp!r}, cv={cv!r} J/kg/K); expected cp > cv > 0."
