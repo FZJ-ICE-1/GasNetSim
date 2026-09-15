@@ -46,7 +46,7 @@ for idx, pipeline in sorted(network.pipelines.items()):
 print(f"\nCompressor status:")
 for idx, compressor in sorted(network.compressors.items()):
     flow = compressor.flow_rate or 0
-    power = compressor.power_consumption()
+    power = compressor.calculate_power()
     ratio = compressor.compression_ratio
     inlet_p = compressor.inlet.pressure / bar
     outlet_p = compressor.outlet.pressure / bar

@@ -13,7 +13,6 @@ from scipy.constants import bar
 
 from GasNetSim.components.compressor import Compressor, ReverseFlowError
 from GasNetSim.components.node import Node
-from GasNetSim.components.pipeline import Pipeline
 from GasNetSim.components.gas_mixture.typical_mixture_composition import NATURAL_GAS_gri30
 import GasNetSim as gns
 
@@ -77,7 +76,7 @@ class TestCompressor(unittest.TestCase):
         self.assertEqual(compressor.efficiency, 0.85)  # Default
         self.assertEqual(compressor.drive, "electric")  # Default
         self.assertIsNone(compressor.flow_rate)
-        self.assertEqual(compressor.power_consumption_value, 0.0)
+        self.assertEqual(compressor.power_consumption, 0.0)
 
     def test_compressor_custom_parameters(self):
         """Test compressor initialization with custom parameters."""
@@ -106,32 +105,6 @@ class TestCompressor(unittest.TestCase):
                 thermodynamic_process="invalid_process"
             )
 
-    def test_update_flow_rate(self):
-        """Test compressor flow rate calculation."""
-        compressor = Compressor(
-            compressor_index=1,
-            inlet=self.inlet_node,
-            outlet=self.outlet_node,
-            compression_ratio=1.2
-        )
-
-        # Test flow rate calculation
-        total_flow_in = 50.0
-        total_flow_out = 45.0
-        inlet_node_demand = 10.0
-        outlet_node_demand = 15.0
-
-        compressor.update_flow_rate(
-            total_flow_in, total_flow_out,
-            inlet_node_demand, outlet_node_demand
-        )
-
-        expected_flow = (total_flow_in - inlet_node_demand + total_flow_out + outlet_node_demand) / 2
-        expected_flow = (50.0 - 10.0 + 45.0 + 15.0) / 2  # = 50.0
-
-        self.assertAlmostEqual(compressor.flow_rate, expected_flow, places=6)
-        self.assertIsNotNone(compressor.mass_flow_rate)
-
     def test_power_calculation(self):
         """Test compressor power consumption calculation."""
         compressor = Compressor(
@@ -144,21 +117,20 @@ class TestCompressor(unittest.TestCase):
 
         # Set a flow rate
         compressor.flow_rate = 25.0
-        compressor.mass_flow_rate = 25.0 * 0.8  # Approximate gas density
 
         power = compressor.calculate_power()
 
         # Power should be positive for positive flow
         self.assertGreater(power, 0)
-        self.assertEqual(power, compressor.power_consumption_value)
+        self.assertEqual(power, compressor.power_consumption)
 
         # Test zero flow case
         compressor.flow_rate = 0.0
         zero_power = compressor.calculate_power()
         self.assertEqual(zero_power, 0.0)
 
-    def test_power_consumption_legacy_method(self):
-        """Test legacy power_consumption() method."""
+    def test_calculate_power_updates_power_consumption(self):
+        """The calculated power is stored on the compressor."""
         compressor = Compressor(
             compressor_index=1,
             inlet=self.inlet_node,
@@ -166,62 +138,31 @@ class TestCompressor(unittest.TestCase):
         )
 
         compressor.flow_rate = 20.0
-        compressor.mass_flow_rate = 16.0
 
-        power1 = compressor.calculate_power()
-        power2 = compressor.power_consumption()
+        power = compressor.calculate_power()
 
-        self.assertEqual(power1, power2)
+        self.assertEqual(power, compressor.power_consumption)
 
-    def test_calculate_incoming_flows_and_derivatives(self):
-        """Test calculation of incoming flows from connected pipelines."""
+    def test_reverse_flow_raises(self):
+        """A converged reverse flow through a fixed-ratio station is invalid."""
         compressor = Compressor(
             compressor_index=1,
             inlet=self.inlet_node,
             outlet=self.outlet_node
         )
 
-        # Create test pipelines with proper pressure initialization
-        # Set pressures for the test nodes first
-        self.supply_node.pressure = 50 * bar
-        self.inlet_node.pressure = 40 * bar
-        self.outlet_node.pressure = 44 * bar
-        self.demand_node.pressure = 35 * bar
+        compressor.flow_rate = -5.0
+        with self.assertRaises(ReverseFlowError):
+            compressor.validate_flow_direction()
 
-        pipeline_in = Pipeline(
-            pipeline_index=1,
-            inlet=self.supply_node,
-            outlet=self.inlet_node,
-            diameter=0.5,
-            length=1000
-        )
-        # Calculate actual flow rate instead of setting it manually
-        pipeline_in.calc_flow_rate()
+        # Power calculation also validates the flow direction defensively.
+        with self.assertRaises(ReverseFlowError):
+            compressor.calculate_power()
 
-        pipeline_out = Pipeline(
-            pipeline_index=2,
-            inlet=self.outlet_node,
-            outlet=self.demand_node,
-            diameter=0.4,
-            length=800
-        )
-        # Calculate actual flow rate instead of setting it manually
-        pipeline_out.calc_flow_rate()
-
-        pipelines = [pipeline_in, pipeline_out]
-
-        total_flow_in, total_deriv_in, total_flow_out, total_deriv_out = \
-            compressor.calculate_incoming_flows_and_derivatives(pipelines)
-
-        # Should return actual calculated flows (not the hardcoded values)
-        self.assertIsInstance(total_flow_in, float)
-        self.assertIsInstance(total_flow_out, float)
-        self.assertIsInstance(total_deriv_in, float)
-        self.assertIsInstance(total_deriv_out, float)
-
-        # Flows should be positive given our pressure setup
-        self.assertGreater(total_flow_in, 0)
-        self.assertGreater(total_flow_out, 0)
+        # Solver round-off around zero flow is not reverse flow.
+        compressor.flow_rate = -1e-9
+        compressor.validate_flow_direction()
+        self.assertEqual(compressor.calculate_power(), 0.0)
 
     def test_calc_flow_rate_methods(self):
         """Test various flow rate calculation methods."""
@@ -240,27 +181,22 @@ class TestCompressor(unittest.TestCase):
         self.assertEqual(compressor.calculate_stable_flow_rate(), 15.5)
 
     def test_gas_mixture_update(self):
-        """Test gas mixture update based on flow direction."""
+        """The station always exposes the inlet node's current gas mixture."""
         compressor = Compressor(
             compressor_index=1,
             inlet=self.inlet_node,
             outlet=self.outlet_node
         )
 
-        # Test forward flow
-        compressor.flow_rate = 10.0
-        compressor.update_gas_mixture()
-        self.assertEqual(compressor.gas_mixture, self.inlet_node.gas_mixture)
+        original_mixture = compressor.gas_mixture
+        self.inlet_node.update_gas_mixture()
 
-        # Test reverse flow
-        compressor.flow_rate = -5.0
-        compressor.update_gas_mixture()
-        self.assertEqual(compressor.gas_mixture, self.outlet_node.gas_mixture)
+        self.assertIsNot(compressor.gas_mixture, original_mixture)
+        self.assertIs(compressor.gas_mixture, self.inlet_node.gas_mixture)
 
-        # Test zero/None flow
-        compressor.flow_rate = None
+        # The compatibility method is no longer needed to synchronize state.
         compressor.update_gas_mixture()
-        self.assertEqual(compressor.gas_mixture, self.inlet_node.gas_mixture)
+        self.assertIs(compressor.gas_mixture, self.inlet_node.gas_mixture)
 
     def test_mass_flow_calculation(self):
         """Test gas mass flow rate calculation."""
@@ -277,6 +213,10 @@ class TestCompressor(unittest.TestCase):
         # Should be volumetric flow * gas density
         expected_mass_flow = 20.0 * compressor.gas_mixture.standard_density
         self.assertAlmostEqual(mass_flow, expected_mass_flow, places=3)
+
+        # An explicit standard density overrides the gas mixture's value.
+        compressor.standard_density = 0.5
+        self.assertAlmostEqual(compressor.calc_gas_mass_flow(), 10.0, places=12)
 
     def test_slope_correction(self):
         """Test pipe slope correction (should be zero for compressors)."""
@@ -344,8 +284,9 @@ class TestCompressorNetworkIntegration(unittest.TestCase):
         self.assertGreater(compressor.flow_rate, 0)
 
         # Power consumption should be positive
-        power = compressor.power_consumption()
+        power = compressor.calculate_power()
         self.assertGreater(power, 0)
+        self.assertEqual(power, compressor.power_consumption)
 
         # Compression ratio should be maintained
         inlet_pressure = compressor.inlet.pressure

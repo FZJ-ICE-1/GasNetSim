@@ -520,11 +520,7 @@ class Network:
                     #     pressure_init[i] = pressure_init[j] / (1 - 0.05 * (res/max_resistance) * (flow /max_flow))
                     # pressure_init[i] = pressure_init[j] / 0.98
 
-            # Propagate initial pressures across compressors using the
-            # compression ratio so nodes only reachable through a compressor
-            # chain still get seeded. Without this, pressure_init stays None
-            # downstream of any series-compressor and the solver raises
-            # NoneType / float in the first Newton step.
+            # Initialize pressures across compressors from their fixed ratios.
             if self.compressors is not None:
                 for compressor in self.compressors.values():
                     i = self.node_id_to_simulation_node_index(compressor.inlet_index)
@@ -537,16 +533,13 @@ class Network:
                     elif pressure_init[i] is None:
                         pressure_init[i] = pressure_init[j] / ratio
 
-        # Add per-node jitter to break degenerate flat sections (adjacent
-        # zero-flow junctions seeded at identical pressure because the
-        # propagation formula reduces to identity, which makes Weymouth's
-        # (p1**2 - p2**2)**(-0.5) singular on the first Newton step).
+        # Avoid singular derivatives at equal pressures in the initial state.
         for sim_idx in range(len(pressure_init)):
             if pressure_init[sim_idx] is None:
                 continue
             node_id = self.simulation_node_index_to_node_id(sim_idx)
             if self.nodes[node_id].pressure is not None:
-                continue  # don't perturb reference / pressure-set nodes
+                continue  # Preserve prescribed pressures.
             jitter = ((int(node_id) % 11) - 5) * 1000.0
             pressure_init[sim_idx] = pressure_init[sim_idx] + jitter
 
@@ -636,20 +629,9 @@ class Network:
     def jacobian_matrix(self, use_cuda=False, sparse_matrix=False):
         """Build the augmented Newton system.
 
-        Variables (in order):
-          - nodal pressures at every node (n_nodes entries)
-          - compressor flow rate Q_c per compressor (n_compressors entries)
-
-        Equations:
-          - flow balance at every node (n_nodes entries), restricted later to
-            junction nodes by deleting non-junction rows
-          - pressure-ratio constraint per compressor: P_outlet - r*P_inlet = 0
-            (n_compressors entries, appended after the node rows)
-
-        Treating Q_c as a Newton variable and the pressure ratio as an
-        equation (rather than a post-step projection) avoids the
-        compounding-projection failure mode that breaks convergence when
-        many compressors are present.
+        Nodal pressures and compressor flow rates are the unknowns. The
+        equations comprise nodal flow balances and one fixed pressure-ratio
+        constraint per compressor.
         """
 
         connections = self.connections
@@ -687,30 +669,18 @@ class Network:
                 continue
 
             if type(connection) is Compressor:
-                # Augmented handling: Q_c is a Newton variable, constraint
-                # P_outlet - r*P_inlet = 0 lives in its own row.
+                # Compressor flow is an independent Newton variable.
                 col = compressor_col[connection.compressor_index]
                 r = connection.compression_ratio
 
-                # Flow-balance contribution of Q_c:
-                #   nodal_flow[i] -= Q_c (outflow at compressor inlet)
-                #   nodal_flow[j] += Q_c (inflow at compressor outlet)
-                # In the convention J @ delta_x = delta_flow with
-                #   delta_flow = f_target - nodal_flow:
-                #   d(nodal_flow[i])/dQ_c = -1, so the +1 contribution to
-                #   nodal_flow[j] and -1 contribution to nodal_flow[i]
-                #   appear as +1 and -1 in J's compressor column.
+                # Q_c leaves the inlet node and enters the outlet node.
                 jacobian_mat[i][col] += -1
                 jacobian_mat[j][col] += +1
 
-                # Constraint row at index col:
-                #   F[col] = P_outlet - r*P_inlet, want = 0.
-                #   dF[col]/dP_inlet = -r, dF[col]/dP_outlet = +1.
-                # Same convention J @ delta_x = -F = r*P_inlet - P_outlet:
+                # Fixed-ratio constraint: P_outlet - r*P_inlet = 0.
                 jacobian_mat[col][i] += -r
                 jacobian_mat[col][j] += +1
             else:
-                # Standard pipeline/resistance handling
                 slope_corr = connection.calc_pipe_slope_correction()
                 p1 = connection.inlet.pressure
                 p2 = connection.outlet.pressure
@@ -732,8 +702,7 @@ class Network:
                         is_inlet=False
                     )
 
-        # Delete only NON-JUNCTION NODE rows/cols (indices < n_nodes).
-        # Compressor rows/cols (indices >= n_nodes) survive unchanged.
+        # Retain all compressor rows and columns in the augmented system.
         jacobian_mat = delete_matrix_rows_and_columns(jacobian_mat, non_junction_nodes_sim_indices)
 
         return jacobian_mat, flow_mat
@@ -835,30 +804,15 @@ class Network:
             r.update_gas_mixture()
 
     def update_compressor_parameters(self):
-        """Refresh compressor node references and gas mixture state.
-
-        Flow rate Q_c and the P_outlet = r*P_inlet pressure constraint are
-        both handled inside the augmented Newton system in jacobian_matrix()
-        and the simulation() main loop. We deliberately do not overwrite
-        outlet pressure here — that post-step projection used to compound
-        across many compressors and break convergence.
-
-        Also keep mass_flow_rate in sync with the current Newton estimate
-        of Q_c so that power_consumption() reflects the latest state.
-        """
+        """Refresh compressor node references and mass flow rates."""
         if self.compressors is None:
             return
         for compressor in self.compressors.values():
             compressor.inlet = self.nodes[compressor.inlet_index]
             compressor.outlet = self.nodes[compressor.outlet_index]
-            compressor.update_gas_mixture()
             if compressor.flow_rate is not None:
-                std_density = (
-                    compressor.gas_mixture.standard_density
-                    if hasattr(compressor.gas_mixture, "standard_density")
-                    else 0.8
-                )
-                compressor.mass_flow_rate = compressor.flow_rate * std_density
+                # Respect an explicitly configured standard density.
+                compressor.mass_flow_rate = compressor.calc_gas_mass_flow()
 
     def update_connection_flow_rate(self):
         for connection in self.connections.values():
@@ -1020,11 +974,7 @@ class Network:
                 use_cuda=use_cuda,
             )
 
-            # Append the compressor constraint residuals so the augmented
-            # Newton system in jacobian_matrix() has a matching RHS.
-            # Constraint per compressor: F = P_outlet - r*P_inlet (= 0 at
-            # convergence). Convention J @ delta_x = -F, so we append
-            #   r*P_inlet - P_outlet.
+            # Append fixed pressure-ratio residuals for compressors.
             if self.compressors is not None and len(self.compressors) > 0:
                 constraint_residuals = []
                 for compressor in self.compressors.values():
@@ -1064,11 +1014,7 @@ class Network:
             if use_cuda:
                 delta_p = cp.linalg.solve(j_mat, delta_flow)
             else:
-                # Fall back to least squares if the Newton Jacobian is
-                # singular. Hydrogen networks with long series-compressor
-                # chains routinely produce a near-singular Jacobian; lstsq
-                # returns the minimum-norm solution which is meaningful
-                # enough for the next Newton step.
+                # Use a minimum-norm update if the Jacobian is singular.
                 try:
                     delta_p = np.linalg.solve(
                         j_mat, delta_flow
@@ -1179,6 +1125,9 @@ class Network:
                 raise RuntimeError(
                     f"Simulation not converged in {max_iter} iteration(s)!"
                 )
+
+        for compressor in (self.compressors or {}).values():
+            compressor.validate_flow_direction()
 
         logger.info(f"Simulation converges in {n_iter} iterations.")
         # logger.info(p)
