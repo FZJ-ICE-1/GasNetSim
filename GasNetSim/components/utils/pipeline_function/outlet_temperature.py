@@ -26,7 +26,7 @@ def calculate_gamma_coefficient(mu_jt, Z, R_specific, f, qm, p_avg, D):
 
     :param mu_jt: Joule–Thomson coefficient [K/Pa]
     :param Z: Compressibility factor [-]
-    :param R_specific:
+    :param R_specific: Specific gas constant [J/(kg-K)]
     :param f: friction factor [-]
     :param qm: Mass flow rate [kg/s]
     :param p_avg: Average pressure [Pa]
