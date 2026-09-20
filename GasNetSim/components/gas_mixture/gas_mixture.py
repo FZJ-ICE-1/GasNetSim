@@ -167,6 +167,31 @@ def _prepare_gerg2008_composition(
     return eos_composition, composition_dict
 
 
+def sync_composition_from_eos(gas_mixture: GasMixture):
+    """Update the ``composition`` dict from the current ``eos_composition`` array."""
+    gas_mixture.composition = convert_gerg2008_to_dictionary(gas_mixture.eos_composition)
+
+
+def update_gas_mixture(gas_mixture: GasMixture):
+    """Recalculate all derived properties in-place from current state."""
+    updated = calculate_gas_mixture(
+        pressure=gas_mixture.pressure,
+        temperature=gas_mixture.temperature,
+        composition=gas_mixture.eos_composition,
+        method=gas_mixture.method,
+        viscosity_method=gas_mixture.viscosity_method,
+    )
+    for field in (
+        "composition", "eos_composition", "compressibility", "specific_gravity",
+        "molar_mass", "density", "standard_density", "joule_thomson_coefficient",
+        "viscosity", "heat_capacity_constant_pressure", "R_specific",
+        "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg",
+        "LHV_J_per_m3", "LHV_J_per_sm3", "LHV_J_per_kg",
+        "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv",
+    ):
+        setattr(gas_mixture, field, getattr(updated, field))
+
+
 def _viscosity_method(method: str) -> ViscosityMethod:
     if method == "Herning-Zipperer":
         return ViscosityMethod.HERNING_ZIPPERER
