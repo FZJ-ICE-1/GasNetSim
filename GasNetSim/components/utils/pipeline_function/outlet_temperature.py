@@ -47,13 +47,16 @@ def calculate_pipeline_outlet_temperature(beta, gamma, Ts, L, T1):
     :param T1: Temperature at pipeline inlet [K]
     :return: Temperature at pipeline outlet [K]
     """
-    return beta / (beta - gamma) * (
-        Ts - Ts * math.exp((gamma - beta) * L)
-    ) + T1 * math.exp((gamma - beta) * L)
+    decay_coefficient = beta + gamma
+    exponential_term = math.exp(-decay_coefficient * L)
+    return (
+        beta * Ts / decay_coefficient * (1 - exponential_term)
+        + T1 * exponential_term
+    )
 
 
 def calculate_steady_state_outlet_temperature(beta, gamma, Ts):
-    return beta * Ts / (beta - gamma)
+    return beta * Ts / (beta + gamma)
 
 
 if __name__ == "__main__":
@@ -96,7 +99,7 @@ if __name__ == "__main__":
 
     Xs_EF[0] = Xs_EB[0] = Xs_TR[0] = 300
 
-    a = gamma - beta
+    a = -(gamma + beta)
     b = beta * 288.15
     for i in range(1, 151):
         Xs_EF[i] = Xs_EF[i - 1] + dx * (a * Xs_EF[i - 1] + b)

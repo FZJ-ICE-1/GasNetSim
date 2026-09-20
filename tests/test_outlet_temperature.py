@@ -52,7 +52,7 @@ def test_pipeline_outlet_temperature_calculation():
 
     Xs_EF[0] = Xs_EB[0] = Xs_TR[0] = 300
 
-    a = gamma - beta
+    a = -(gamma + beta)
     b = beta * 288.15
     for i in range(1, 151):
         Xs_EF[i] = Xs_EF[i - 1] + dx * (a * Xs_EF[i - 1] + b)
@@ -64,6 +64,31 @@ def test_pipeline_outlet_temperature_calculation():
     assert_almost_equal(T_outlet, Xs_EF[-1])
     assert_almost_equal(T_outlet, Xs_EB[-1])
     assert_almost_equal(T_outlet, Xs_TR[-1])
+
+
+def test_joule_thomson_term_increases_temperature_decay_rate():
+    beta = 2e-5
+    gamma = 1e-5
+    surrounding_temperature = 280.0
+    inlet_temperature = 300.0
+    length = 50_000.0
+
+    outlet_temperature = calculate_pipeline_outlet_temperature(
+        beta, gamma, surrounding_temperature, length, inlet_temperature
+    )
+
+    decay = np.exp(-(beta + gamma) * length)
+    expected = (
+        beta * surrounding_temperature / (beta + gamma) * (1 - decay)
+        + inlet_temperature * decay
+    )
+    assert_almost_equal(outlet_temperature, expected)
+    assert_almost_equal(
+        calculate_steady_state_outlet_temperature(
+            beta, gamma, surrounding_temperature
+        ),
+        beta * surrounding_temperature / (beta + gamma),
+    )
 
 
 if __name__ == "__main__":
