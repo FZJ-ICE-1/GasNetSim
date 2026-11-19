@@ -945,9 +945,14 @@ class Network:
         coupling_tol=1e-4,
         outer_pressure_tol=None,
         composition_relaxation_factor=1.0,
+        formulation=None,
         batch_outflow=None,
     ):
-        """Steady-state solve.
+        """Steady-state solve. ``formulation`` selects the unknowns for the
+        direct strategy: "pressure_flow" (nodal pressures and pipe flows) or
+        "pressure" (nodal pressures). None (default) uses "pressure_flow" where
+        it is supported (pipelines only, no CUDA or sparse matrix) and
+        "pressure" otherwise; the staggered strategy always uses "pressure".
 
         ``batch_outflow`` (batch tracking only) sets the gas a pipe delivers to
         its downstream node in a time step, and is kept on the network
@@ -978,11 +983,15 @@ class Network:
         )
 
         if coupling_strategy == "direct":
-            return DirectStrategy(problem=problem, solver=solver).solve(
+            return DirectStrategy(problem=problem, solver=solver, formulation=formulation).solve(
                 self, **common
             )
 
         if coupling_strategy in ("staggered", "outer_picard"):
+            if formulation not in (None, "pressure"):
+                raise ValueError(
+                    "The staggered strategy supports only formulation='pressure'."
+                )
             if problem is not None:
                 raise ValueError(
                     "Custom problem instances are only supported with "

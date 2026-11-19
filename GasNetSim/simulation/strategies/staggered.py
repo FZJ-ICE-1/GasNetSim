@@ -84,7 +84,7 @@ class StaggeredStrategy(Strategy):
     ):
         # no_mixing needs no composition coupling — delegate directly.
         if tracking_method == "no_mixing":
-            return DirectStrategy(solver=self.solver).solve(
+            return DirectStrategy(solver=self.solver, formulation="pressure").solve(
                 network,
                 max_iter=max_iter,
                 tol=tol,
@@ -104,7 +104,9 @@ class StaggeredStrategy(Strategy):
 
         # The pressure step must not change compositions: those are set only
         # by the composition step below.
-        inner_strategy = DirectStrategy(solver=self.solver, run_composition_tracking=False)
+        inner_strategy = DirectStrategy(
+            solver=self.solver, formulation="pressure", run_composition_tracking=False
+        )
         common = dict(
             max_iter=max_iter,
             tol=tol,

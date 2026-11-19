@@ -8,7 +8,7 @@ from GasNetSim.simulation.convergence import (
     nonpositive_pressure_nodes,
 )
 
-from GasNetSim.simulation.formulations import PressureProblem
+from GasNetSim.simulation.formulations import PressureFlowProblem, PressureProblem
 from GasNetSim.simulation.solvers import NewtonRaphsonSolver
 
 from .base_strategy import Strategy
@@ -31,15 +31,29 @@ class DirectStrategy(Strategy):
         from the network and the solve-time configuration.
     solver : Solver, optional
         Custom Solver instance.  If None, NewtonRaphsonSolver is used.
+    formulation : str or None
+        Problem built when ``problem`` is None: "pressure_flow" (pressures and
+        pipe flows, PressureFlowProblem) or "pressure" (nodal pressures as
+        unknowns, PressureProblem). None (default) uses "pressure_flow" where it
+        is supported (pipelines only, dense CPU matrix) and "pressure"
+        otherwise.
     run_composition_tracking : bool
         Passed to the problem built when ``problem`` is None. False keeps the
         nodal compositions fixed during the solve (the pressure step of
         StaggeredStrategy, which owns the composition updates).
     """
 
-    def __init__(self, problem=None, solver=None, run_composition_tracking=True):
+    FORMULATIONS = {"pressure": PressureProblem, "pressure_flow": PressureFlowProblem}
+
+    def __init__(self, problem=None, solver=None, formulation=None,
+                 run_composition_tracking=True):
+        if formulation is not None and formulation not in self.FORMULATIONS:
+            raise ValueError(
+                f"Unknown formulation {formulation!r}; choose from {sorted(self.FORMULATIONS)}."
+            )
         self.problem = problem
         self.solver = solver
+        self.formulation = formulation
         self.run_composition_tracking = run_composition_tracking
 
     def solve(
@@ -58,7 +72,15 @@ class DirectStrategy(Strategy):
         solver = self.solver
 
         if problem is None:
-            problem = PressureProblem(
+            formulation = self.formulation
+            if formulation is None:
+                reason = PressureFlowProblem.unsupported_reason(
+                    network, use_cuda, sparse_matrix
+                )
+                formulation = "pressure" if reason else "pressure_flow"
+                if reason:
+                    logger.info("Using formulation='pressure': %s", reason)
+            problem = self.FORMULATIONS[formulation](
                 network,
                 use_cuda=use_cuda,
                 sparse_matrix=sparse_matrix,
