@@ -34,7 +34,7 @@ class GasMixture:
     composition: OrderedDict
     eos_composition: np.ndarray
     method: str = "GERG-2008"
-    viscosity_method: str = "Herning-Zipperer"
+    viscosity_method: str = "LBC"
     compressibility: float = None
     specific_gravity: float = None
     molar_mass: float = None
@@ -69,7 +69,7 @@ def calculate_gas_mixture(
     temperature: float,
     composition: CompositionInput,
     method: str = "GERG-2008",
-    viscosity_method: str = "Herning-Zipperer",
+    viscosity_method: str = "LBC",
     T_ref_dens_degreeC: float = 0.0,
     T_ref_comb_degreeC: float = 25.0,
 ) -> GasMixture:
@@ -81,7 +81,7 @@ def calculate_gas_mixture(
         temperature: Gas temperature [K].
         composition: Component mole fractions as a dictionary or GERG-2008 array.
         method: EOS method. Currently only GERG-2008 is supported.
-        viscosity_method: Viscosity calculation method.
+        viscosity_method: Viscosity calculation method; defaults to density-dependent LBC.
         T_ref_dens_degreeC: Reference temperature for standard density and volume conversions [degC].
         T_ref_comb_degreeC: Reference temperature for heating value calculation [degC].
     """
@@ -100,6 +100,7 @@ def calculate_gas_mixture(
         pressure,
         eos_composition,
         _viscosity_method(viscosity_method),
+        density=eos_mixture.rho,
     )
     lhv_molar, hhv_molar = CalculateHeatingValuesMolar_numba(
         eos_composition,
@@ -211,6 +212,8 @@ def update_gas_mixture(gas_mixture: GasMixture):
 
 
 def _viscosity_method(method: str) -> ViscosityMethod:
+    if method == "LBC":
+        return ViscosityMethod.LBC
     if method == "Herning-Zipperer":
         return ViscosityMethod.HERNING_ZIPPERER
     if method == "Lucas":
