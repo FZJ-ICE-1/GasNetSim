@@ -8,6 +8,13 @@ from GasNetSim.components.utils.cuda_support import list_to_array
 
 logger = logging.getLogger(__name__)
 
+# Gas mixtures are recomputed during the iteration only where the nodal state
+# has moved by more than these limits since the last evaluation (see
+# Network.update_node_parameters): relative pressure change, and absolute
+# change of any mole fraction.
+GAS_PROPERTY_PRESSURE_RTOL = 0.0
+GAS_PROPERTY_COMPOSITION_ATOL = 1e-10
+
 
 class PressureProblem(Problem):
     """
@@ -107,6 +114,11 @@ class PressureProblem(Problem):
             tracking_method=tracking_method,
             time_step=time_step,
             cached_batch_information=cached_batch_information,
+        )
+
+        self._gas_property_limits = dict(
+            pressure_rtol=GAS_PROPERTY_PRESSURE_RTOL,
+            composition_atol=GAS_PROPERTY_COMPOSITION_ATOL,
         )
 
         # Cache for last _compute(x) result
@@ -222,7 +234,8 @@ class PressureProblem(Problem):
         #    gas-mixture properties (compressibility, viscosity, etc.)
         p_full = self._x_to_full_p(x)
         network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t
+            pressure=p_full, flow=self._f_target, temperature=self._t,
+            **self._gas_property_limits,
         )
         # Refresh flow rates at the current pressures *before* re-assigning
         # gas-mixture nodes (inlet vs outlet).  For pipelines whose pressure
@@ -303,13 +316,23 @@ class PressureProblem(Problem):
         """Rebuild the nodal gas mixtures from the tracked compositions.
 
         The tracker keeps its own start-of-solve compositions, so the permanent
-        composition can hold the current iterate's.
+        composition can hold the current iterate's. Skipped when nothing has
+        changed noticeably, because rebuilding evaluates the EOS at every node.
         """
         network = self.network
+        changed = any(
+            np.max(np.abs(node.gas_mixture.eos_composition_tmp
+                          - node.gas_mixture.eos_composition))
+            > GAS_PROPERTY_COMPOSITION_ATOL
+            for node in network.nodes.values()
+        )
+        if not changed:
+            return
         for node in network.nodes.values():
             node.gas_mixture.eos_composition = node.gas_mixture.eos_composition_tmp.copy()
         network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t
+            pressure=p_full, flow=self._f_target, temperature=self._t,
+            **self._gas_property_limits,
         )
         if network.pipelines is not None:
             network.update_pipeline_parameters()

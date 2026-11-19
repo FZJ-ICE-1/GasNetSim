@@ -7,7 +7,7 @@
 #     Last change by yifei
 #    *****************************************************************************
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Union
 
 import numpy as np
@@ -63,6 +63,10 @@ class GasMixture:
     # that recalculating the mixture (update_gas_mixture) uses the same ones.
     T_ref_dens_degreeC: float = 0.0
     T_ref_comb_degreeC: float = 25.0
+    # (pressure, temperature, EOS composition) the properties above were
+    # computed at. Kept separately because callers overwrite eos_composition
+    # (e.g. composition tracking) before the properties are recomputed.
+    evaluated_state: tuple = field(default=None, repr=False)
 
 
 def calculate_gas_mixture(
@@ -167,6 +171,29 @@ def calculate_gas_mixture(
         Cv=eos_mixture.Cv,
         T_ref_dens_degreeC=T_ref_dens_degreeC,
         T_ref_comb_degreeC=T_ref_comb_degreeC,
+        evaluated_state=(pressure, temperature, eos_composition.copy()),
+    )
+
+
+def properties_are_current(
+    gas_mixture: GasMixture,
+    pressure: float,
+    temperature: float,
+    eos_composition: np.ndarray,
+    pressure_rtol: float = 0.0,
+    composition_atol: float = 0.0,
+) -> bool:
+    """Whether the mixture's properties are within the given limits of those at
+    the requested state: pressure within ``pressure_rtol`` (relative),
+    temperature equal, and every mole fraction within ``composition_atol``."""
+    state = gas_mixture.evaluated_state
+    if state is None:
+        return False
+    p0, t0, c0 = state
+    return (
+        temperature == t0
+        and abs(pressure - p0) <= pressure_rtol * abs(p0)
+        and float(np.max(np.abs(np.asarray(eos_composition) - c0))) <= composition_atol
     )
 
 
@@ -214,7 +241,7 @@ def update_gas_mixture(gas_mixture: GasMixture):
         "viscosity", "heat_capacity_constant_pressure", "R_specific",
         "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg",
         "LHV_J_per_m3", "LHV_J_per_sm3", "LHV_J_per_kg",
-        "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv",
+        "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv", "evaluated_state",
     ):
         setattr(gas_mixture, field, getattr(updated, field))
 

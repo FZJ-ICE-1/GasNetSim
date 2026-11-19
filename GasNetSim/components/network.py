@@ -20,6 +20,7 @@ from collections import OrderedDict
 # from .utils.gas_mixture.heating_value import *
 from .gas_mixture.gas_mixture import (
     calculate_gas_mixture,
+    properties_are_current,
     reference_temperatures,
     sync_composition_from_eos,
     update_gas_mixture,
@@ -785,20 +786,37 @@ class Network:
     def calculate_nodal_inflow_composition(self):
         pass
 
-    def update_node_parameters(self, pressure, flow, temperature):
+    def update_node_parameters(self, pressure, flow, temperature,
+                               pressure_rtol=0.0, composition_atol=0.0):
+        """Set nodal pressures and flows and recompute the gas mixtures.
+
+        A node whose pressure (relative) and composition (absolute mole
+        fraction) differ from those its gas mixture was computed at by no more
+        than ``pressure_rtol`` and ``composition_atol`` keeps its mixture: the
+        EOS evaluation is the most expensive part of a solver iteration. Its
+        composition is then reset to the one the properties belong to. With
+        the default of zero, only an exactly unchanged state is skipped.
+        """
         for i in range(len(flow)):
             node_id = self.simulation_node_index_to_node_id(i)
-            self.nodes[node_id].pressure = pressure[i]
-            self.nodes[node_id].volumetric_flow = flow[i]
-            gas_mixture = self.nodes[node_id].gas_mixture
-            self.nodes[node_id].gas_mixture = calculate_gas_mixture(
-                pressure=self.nodes[node_id].pressure,
-                temperature=self.nodes[node_id].temperature,
-                composition=gas_mixture.eos_composition,
-                method=gas_mixture.method,
-                viscosity_method=gas_mixture.viscosity_method,
-                **reference_temperatures(gas_mixture),
-            )
+            node = self.nodes[node_id]
+            node.pressure = pressure[i]
+            node.volumetric_flow = flow[i]
+            gas_mixture = node.gas_mixture
+            if properties_are_current(
+                gas_mixture, node.pressure, node.temperature,
+                gas_mixture.eos_composition, pressure_rtol, composition_atol,
+            ):
+                gas_mixture.eos_composition = gas_mixture.evaluated_state[2].copy()
+            else:
+                node.gas_mixture = calculate_gas_mixture(
+                    pressure=node.pressure,
+                    temperature=node.temperature,
+                    composition=gas_mixture.eos_composition,
+                    method=gas_mixture.method,
+                    viscosity_method=gas_mixture.viscosity_method,
+                    **reference_temperatures(gas_mixture),
+                )
             # self.nodes[node_id].update_gas_mixture()
 
             if self.nodes[node_id].flow_type == "volumetric":

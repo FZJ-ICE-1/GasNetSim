@@ -167,7 +167,8 @@ class PressureFlowProblem(PressureProblem):
         network = self.network
         p_full = self._x_to_full_p(p_j)
         network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t
+            pressure=p_full, flow=self._f_target, temperature=self._t,
+            **self._gas_property_limits,
         )
         for connection, q_e in zip(self._edges, q):
             connection.flow_rate = float(q_e)
