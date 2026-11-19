@@ -22,6 +22,20 @@ from GasNetSim.components.gas_mixture.eos.gerg2008_constants import RGERG
 # the gas mixtures (standard_conditions), so that a pipe flow in sm3/s and a
 # nodal flow converted with HHV_J_per_sm3 describe the same mass.
 
+# Low-flow regularisation of the pipe law, see Pipeline.calc_flow_rate().
+# Q = c * d / (d^2 + delta^2)^(1/4) with d = p1^2 - p2^2 - S equals the usual
+# c * sign(d) * sqrt(|d|) to within delta^2 / (4 d^2) once |d| >> delta, but has a
+# finite slope at zero flow. 1e9 Pa^2 corresponds to a pressure difference of about
+# 70 Pa at 70 bar, far below any transport pipe's pressure drop.
+ZERO_FLOW_SMOOTHING_PA2 = 1.0e9
+# Friction factors are evaluated at no less than this Reynolds number, see
+# Pipeline.calculate_pipe_friction_factor().
+TRANSITION_REYNOLDS_NUMBER = 2100
+# An explicitly chosen laminar law (friction_factor_method="hagen-poiseuille")
+# is evaluated at no less than this Reynolds number, so that f = 64/Re stays
+# finite (f <= 64) at zero flow instead of collapsing the pipe's conductance.
+MIN_LAMINAR_REYNOLDS_NUMBER = 1.0
+
 
 class Pipeline:
     """
@@ -129,8 +143,7 @@ class Pipeline:
         caused by the pressure difference
         :return: Slope correction factor
         """
-        specific_gravity = self.gas_mixture.specific_gravity
-        z = self.calc_average_compressibility()
+        specific_gravity, z = self._slope_gas_properties()
         h1 = self.inlet.altitude
         h2 = self.outlet.altitude
         avg_pressure = self.calc_average_pressure()
@@ -146,6 +159,25 @@ class Pipeline:
             )
         except:
             print("Error calculating the slope correction!")
+
+    def _slope_gas_properties(self):
+        """Specific gravity and compressibility for the slope correction.
+
+        The pipe's own gas mixture is that of its upstream node, so it switches
+        when the flow reverses. On an inclined pipe that should carry no flow (a
+        zero-demand dead end at a different height), the slope correction would
+        then change with the sign of the flow it determines, and Newton-Raphson
+        oscillates around a balance point that does not exist. The mean of the two
+        end nodes' gases does not depend on the flow direction. Z of each is
+        evaluated at the pipe's average state, as in the pipe law.
+        """
+        gas_in = self.inlet.gas_mixture
+        gas_out = self.outlet.gas_mixture
+        return (
+            0.5 * (gas_in.specific_gravity + gas_out.specific_gravity),
+            0.5 * (self.calc_average_compressibility(gas_in)
+                   + self.calc_average_compressibility(gas_out)),
+        )
 
     def calc_average_compressibility(self, gas_mixture=None):
         """Compressibility factor at the pipe's average pressure and temperature.
@@ -198,8 +230,7 @@ class Pipeline:
 
         p1 = self.inlet.pressure
         p2 = self.outlet.pressure
-        specific_gravity = self.gas_mixture.specific_gravity
-        z = self.calc_average_compressibility()
+        specific_gravity, z = self._slope_gas_properties()
         avg_temperature = self.calc_average_temperature()
         avg_pressure = self.calc_average_pressure()
 
@@ -289,29 +320,32 @@ class Pipeline:
             return 0.01
 
         reynolds_number = self.calculate_reynolds_number()
-        if reynolds_number >= 2100:
-            if method == "weymouth":
-                return 0.0093902 / (self.diameter ** (1 / 3))
-            elif method == "chen":
-                return chen(
-                    epsilon=self.roughness,
-                    d=self.diameter,
-                    N_re=self.calculate_reynolds_number(),
-                )
-            elif method == "nikuradse":
-                return nikuradse(d=self.diameter, epsilon=self.roughness)
-            elif method == "colebrook-white":
-                return colebrook_white(
-                    epsilon=self.roughness,
-                    d=self.diameter,
-                    N_re=self.calculate_reynolds_number(),
-                )
-        else:
-            # return 0.05
-            # return chen(epsilon=self.roughness, d=self.diameter, N_re=self.calculate_reynolds_number())
-            # print(self.diameter, self.gas_mixture.density, self.gas_mixture.viscosity)
-            # print(self.calculate_reynolds_number())
-            return hagen_poiseuille(N_re=self.calculate_reynolds_number())
+        if method == "hagen-poiseuille" and reynolds_number < TRANSITION_REYNOLDS_NUMBER:
+            return hagen_poiseuille(N_re=max(reynolds_number, MIN_LAMINAR_REYNOLDS_NUMBER))
+        # Below the transition the laminar value 64/Re grows without bound as the
+        # flow vanishes (it is infinite at zero flow). The pipe's conductance then
+        # collapses and idle pipes, e.g. to zero-demand nodes, make the Newton
+        # system singular. A transmission pipe that carries gas is turbulent, and an
+        # idle one carries almost none either way, so the friction factor is held at
+        # its value at the transition Reynolds number instead.
+        reynolds_number = max(reynolds_number, TRANSITION_REYNOLDS_NUMBER)
+        if method == "weymouth":
+            return 0.0093902 / (self.diameter ** (1 / 3))
+        elif method == "chen":
+            return chen(
+                epsilon=self.roughness,
+                d=self.diameter,
+                N_re=reynolds_number,
+            )
+        elif method == "nikuradse":
+            return nikuradse(d=self.diameter, epsilon=self.roughness)
+        elif method == "colebrook-white":
+            return colebrook_white(
+                epsilon=self.roughness,
+                d=self.diameter,
+                N_re=reynolds_number,
+            )
+        return hagen_poiseuille(N_re=reynolds_number)
 
     def calculate_fictitious_resistance(self):
         tb = standard_conditions.STANDARD_TEMPERATURE
@@ -395,16 +429,16 @@ class Pipeline:
         Calculate the volumetric flow rate through the pipe
         :return: Volumetric flow rate [sm3/s]
         """
-        flow_direction = self.determine_flow_direction()
         p1 = self.inlet.pressure
         p2 = self.outlet.pressure
 
         slope_correction = self.calc_pipe_slope_correction()
         tmp = self.calculate_coefficient_for_iteration() * self.conversion_factor
 
-        self.flow_rate = (
-            flow_direction * abs(p1**2 - p2**2 - slope_correction) ** (1 / 2) * tmp
-        )
+        # sign(d) * sqrt(|d|), smoothed at zero flow (ZERO_FLOW_SMOOTHING_PA2) so
+        # that residual and Jacobian stay finite and consistent for idle pipes.
+        drive = p1**2 - p2**2 - slope_correction
+        self.flow_rate = tmp * drive * (drive**2 + ZERO_FLOW_SMOOTHING_PA2**2) ** -0.25
 
         return self.flow_rate
 
@@ -418,7 +452,11 @@ class Pipeline:
         pipeline_coefficient = (
             self.calculate_coefficient_for_iteration() * self.conversion_factor
         )
-        tmp = (abs(p1**2 - p2**2 - slope_corr)) ** (-0.5)
+        # Derivative of the smoothed law in calc_flow_rate(): 2 dQ/dd / c, which
+        # equals |d|^(-1/2) away from zero flow and stays finite at d = 0.
+        drive = p1**2 - p2**2 - slope_corr
+        delta2 = ZERO_FLOW_SMOOTHING_PA2**2
+        tmp = 2.0 * (drive**2 / 2.0 + delta2) / (drive**2 + delta2) ** 1.25
         dsc_dp = self.calc_slope_correction_pressure_derivative(is_inlet)
 
         if is_inlet:
