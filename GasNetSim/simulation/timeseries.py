@@ -6,6 +6,7 @@
 #     Last change on 1/5/25, 11:15 PM
 #     Last change by yifei
 #    *****************************************************************************
+import numpy as np
 import pandas as pd
 from pathlib import Path
 import logging
@@ -15,6 +16,14 @@ from tqdm import tqdm
 from typing import Dict, List
 
 from ..components.network import Network
+from .results import (
+    ResultRecorder,
+    check_result_configuration,
+    extract_step,
+    failed_step,
+    steps_per_chunk,
+    write_results,
+)
 from ..components.utils.utils import plot_network_demand_distribution
 from ..components.utils.cuda_support import *
 
@@ -32,8 +41,18 @@ VALID_RESULT_KEYS = [
     "pipeline_flowrate",
     "pipeline_batch_locations",
     "pipeline_batch_hydrogen_fraction",
-    "pipeline_outflow_hydrogen_fraction"
+    "pipeline_outflow_hydrogen_fraction",
+    "nodal_hydrogen_fraction",
 ]
+
+
+# Exceptions that end one time step without a solution: non-convergence
+# (RuntimeError), a flow-direction cycle or an EOS evaluation outside its range
+# (ValueError, including numpy's LinAlgError for a singular Jacobian),
+# missing values (TypeError) and arithmetic failures (ArithmeticError). The
+# step is stored as NaN and the run continues. Anything else, e.g. KeyError or
+# AttributeError, is a programming or input error and stops the run.
+STEP_FAILURE_ERRORS = (RuntimeError, TypeError, ValueError, ArithmeticError)
 
 
 def read_profiles(file_path, sep=";"):
@@ -199,12 +218,26 @@ def run_time_series(
         results_to_save=["nodal_pressure", "pipeline_flowrate", "nodal_gas_composition"],
         use_cuda=False,
         log_errors=True,
+        chunk=None,
+        composition_dtype=np.float32,
+        memory_warning_gb=2.0,
         **simulation_kwargs,
 ):
     """
     Run time series simulation for the network and save results in specified format.
 
+    Results are numpy arrays (compositions in ``composition_dtype``, stored as
+    step x node x GERG-2008 component; see GasNetSim.simulation.results).
+
+    :param output_format: "excel", "csv", "json", "hdf5", "npz" or "parquet".
+    :param chunk: None keeps all steps in memory and writes once at the end; an
+        integer number of steps, or "day", "week" or "month", writes a part file
+        after each chunk and frees its memory (requires save_to_file).
+    :param composition_dtype: dtype of compositions and hydrogen fractions.
+    :param memory_warning_gb: warn if the results held in memory would exceed this.
     :param log_errors: If True, collect failed time steps in the error log.
+    :return: dict with the result arrays (without chunking), "converged" flags per
+        step, "time_steps", "components" (if compositions are saved) and "files".
     """
     # Validate results_to_save before running the simulation
     validate_results_to_save(results_to_save)
@@ -215,7 +248,16 @@ def run_time_series(
 
     # Initialize
     full_network = copy.deepcopy(network)
-    results = dict([(k, []) for k in results_to_save])
+    chunk_steps = steps_per_chunk(chunk, time_step)
+    check_result_configuration(
+        full_network, results_to_save, len(profiles.index), output_format, save_to_file,
+        chunk_steps, composition_dtype=composition_dtype, memory_warning_gb=memory_warning_gb,
+    )
+    recorder = ResultRecorder(
+        full_network, results_to_save, profiles.index, output_format=output_format,
+        output_filename=output_filename, save_to_file=save_to_file,
+        chunk_steps=chunk_steps, composition_dtype=composition_dtype,
+    )
 
     # # Read profiles
     # if file is not None:
@@ -232,74 +274,68 @@ def run_time_series(
 
     full_network = copy.deepcopy(network)  # first time step
 
+    # full_network always holds the last *converged* state. Each time step is
+    # solved on a copy, because a failed solve leaves its network in a partial
+    # state; that copy is accepted only on success. Failed steps are written as
+    # NaN rows and flagged in results["converged"], so they can never be read
+    # as results, and the next step warm-starts from the last good state.
+
     for t in tqdm(time_steps):
-        full_network.pressure_prev = (
-            pressure_prev  # Nodal pressure values at previous time step
-        )
+        work = copy.deepcopy(full_network)
+        work.pressure_prev = pressure_prev  # Nodal pressure values at previous time step
 
         if pressure_prev is None:
-            full_network.run_initialization = True
+            work.run_initialization = True
         else:
-            full_network.run_initialization = False
-            full_network.assign_pressure_values(pressure_prev)
+            work.run_initialization = False
+            work.assign_pressure_values(pressure_prev)
 
-        for i in full_network.nodes.keys():
-            if i in full_network.reference_nodes:
-                full_network.nodes[i].volumetric_flow = None
-                full_network.nodes[i].energy_flow = None
+        for i in work.nodes.keys():
+            if i in work.reference_nodes:
+                work.nodes[i].volumetric_flow = None
+                work.nodes[i].energy_flow = None
             elif i in profiles.columns:  # Only apply profiles to nodes that have profile data
                 if profile_type == "volumetric":
-                    full_network.nodes[i].volumetric_flow = profiles.loc[t][i]
-                    full_network.nodes[i].convert_volumetric_to_energy_flow()
+                    work.nodes[i].volumetric_flow = profiles.loc[t][i]
+                    work.nodes[i].convert_volumetric_to_energy_flow()
                 elif profile_type == "energy":
-                    full_network.nodes[i].energy_flow = profiles.loc[t][i]
-                    full_network.nodes[i].convert_energy_to_volumetric_flow()
+                    work.nodes[i].energy_flow = profiles.loc[t][i]
+                    work.nodes[i].convert_energy_to_volumetric_flow()
                 else:
                     raise ValueError(f"Unknown profile type {profile_type}!")
-                # full_network.nodes[i].demand_type = 'energy'
             # If node is not a reference node and has no profile data, keep existing flow values
-        # simplified_network = update_network_topology(full_network)
-        simplified_network = full_network
         try:
-            # network = run_snapshot(simplified_network)
-            # for n in full_network.nodes.values():
-            #     if n.volumetric_flow is not None and n.volumetric_flow < 0:
-            #         print(n.volumetric_flow)
-            full_network = copy.deepcopy(
-                run_snapshot(
-                    network=full_network,
-                    tracking_method=tracking_method,
-                    tol=tolerance,
-                    max_iter=max_iter,
-                    time_step=time_step,
-                    underrelaxation_factor=underrelaxation_factor,
-                    use_cuda=use_cuda,
-                    **simulation_kwargs,
-                )
+            full_network = run_snapshot(
+                network=work,
+                tracking_method=tracking_method,
+                tol=tolerance,
+                max_iter=max_iter,
+                time_step=time_step,
+                underrelaxation_factor=underrelaxation_factor,
+                use_cuda=use_cuda,
+                **simulation_kwargs,
             )
             pressure_prev = full_network.save_pressure_values()
-        except (RuntimeError, TypeError) as e:
-            # error_log.append([simplified_network, profiles.iloc[t]])
-            print(e)
+            recorder.record(full_network, t)
+        except STEP_FAILURE_ERRORS as e:
+            logger.error("Time step %s failed: %s: %s", t, type(e).__name__, e)
             if log_errors:
-                error_log.append([e, full_network, profiles.loc[t]])
+                # Only what the log file needs; keeping a copy of the failed
+                # network per step would hold a full network per failure.
+                error_log.append((t, type(e).__name__, str(e)))
+            recorder.record_failed(t)
 
-        results = save_time_series_results(full_network, results, results_to_save)
-    # Save simulation results to file
-    if save_to_file:
-        save_time_series_results_to_file(
-            results, time_steps, output_format, output_filename
-        )
+    results = recorder.finish()
 
     if log_errors and error_log:
         error_log_filename = f"{output_filename}_error_log.txt"
         with open(error_log_filename, "w") as f:
             f.write(f"Error Log - {len(error_log)} errors occurred\n")
             f.write("=" * 80 + "\n\n")
-            for idx, error_info in enumerate(error_log, 1):
+            for idx, (step, error_type, message) in enumerate(error_log, 1):
                 f.write(f"Error {idx}:\n")
-                f.write(f"  Exception: {error_info[0]}\n")
-                f.write(f"  Time step: {error_info[2].name}\n")
+                f.write(f"  Exception: {error_type}: {message}\n")
+                f.write(f"  Time step: {step}\n")
                 f.write("-" * 80 + "\n")
         print(f"Error log saved to {error_log_filename}")
 
@@ -320,54 +356,24 @@ def validate_results_to_save(results_to_save):
         )
 
 
+def save_failed_time_step(network, results, results_to_save):
+    """Append a NaN placeholder (None for per-pipe lists) for a failed time step."""
+    for key in results_to_save:
+        results[key].append(failed_step(network, key))
+    return results
+
+
 def save_time_series_results(network, results, results_to_save):
     """
-    Save simulation results dynamically based on the specified results_to_save keys.
+    Append the values of each key for the current network state to ``results``.
     :param network: The network object after simulation for the current time step.
-    :param results: Dictionary to store results for all time steps.
+    :param results: Dictionary to store results for all time steps (lists).
     :param results_to_save: List of result keys to save (e.g., 'nodal_pressure', 'pipeline_flowrate').
     :return: Updated results dictionary.
     """
-    # Mapping of result keys to corresponding data extraction logic
-    result_extraction_map = {
-        "nodal_pressure": lambda: [node.pressure for node in network.nodes.values()],
-        "nodal_gas_composition": lambda: [
-            node.gas_mixture.composition for node in network.nodes.values()
-        ],
-        "pipeline_flowrate": lambda: [
-            pipe.flow_rate for pipe in network.pipelines.values()
-        ],
-        "pipeline_batch_locations": lambda: [
-            pipe.batch_location_history for pipe in network.pipelines.values()
-        ],
-        "pipeline_batch_hydrogen_fraction": lambda: [
-            [composition[14] for composition in pipe.composition_history]
-            for pipe in network.pipelines.values()
-        ],
-        "pipeline_outflow_hydrogen_fraction": lambda: [
-            pipe.outflow_composition[14] for pipe in network.pipelines.values()
-        ],
-        "nodal_HHV_MJ_per_sm3": lambda: [
-            node.gas_mixture.HHV_J_per_sm3 / 1e6 for node in network.nodes.values()
-        ],
-        "nodal_WI_MJ_per_sm3": lambda: [
-            node.gas_mixture.WI_J_per_sm3 / 1e6 for node in network.nodes.values()
-        ],
-        "nodal_volume_flow_sm3_per_s": lambda: [
-            node.volumetric_flow for node in network.nodes.values()
-        ],
-        "nodal_energy_flow_MW": lambda: [
-            node.energy_flow for node in network.nodes.values()
-        ],
-    }
-
-    # Validate keys (optional; useful if save_time_series_results is called independently)
     validate_results_to_save(results_to_save)
-
-    # Dynamically append results based on keys in results_to_save
     for key in results_to_save:
-        results[key].append(result_extraction_map[key]())
-
+        results[key].append(extract_step(network, key))
     return results
 
 
@@ -378,46 +384,12 @@ def save_time_series_results_to_file(
         output_filename: str = "time_series_results",
 ):
     """
-    Save network.results to a file in the specified format.
-    :param results: Dictionary containing results of simulation (e.g., network.results).
-    :param time_steps: List of time step indices.
-    :param output_format: Output format, options are 'excel', 'csv', 'hdf5', or 'json'.
-    :param output_filename: Base filename for output files.
+    Write results (lists or arrays per key) to a file in the specified format.
+    :param output_format: "excel", "csv", "json", "hdf5", "npz" or "parquet".
     """
-    # Dynamically create DataFrames
-    dataframes = {}
-    for key, data in results.items():
-        if data:
-            label = "node" if "nodal" in key else "pipeline"
-            dataframes[key.replace("_", " ").title()] = pd.DataFrame(
-                data,
-                index=time_steps,
-                columns=[f"{label}_{i + 1}" for i in range(len(data[0]))],
-            )
-
-    # Ensure output directory exists for formats that need it
-    if output_format.lower() in {"csv", "json"}:
-        os.makedirs(output_filename, exist_ok=True)
-
-    # Define format-specific save logic
-    save_methods = {
-        "excel": lambda: save_to_excel(dataframes, output_filename),
-        "csv": lambda: save_to_csv(dataframes, output_filename),
-        "hdf5": lambda: save_to_hdf5(dataframes, output_filename),
-        "json": lambda: save_to_json(dataframes, output_filename),
-    }
-
-    # Save results based on output_format
-    try:
-        save_method = save_methods.get(output_format.lower())
-        if save_method:
-            save_method()
-        else:
-            raise ValueError(
-                f"Unsupported format: {output_format}. Supported formats are: 'excel', 'csv', 'hdf5', 'json'."
-            )
-    except Exception as e:
-        raise IOError(f"Failed to save results: {str(e)}")
+    data = {k: v for k, v in results.items() if k in VALID_RESULT_KEYS}
+    converged = results.get("converged", [True] * len(time_steps))
+    return write_results(data, time_steps, converged, output_format, output_filename)
 
 
 def save_to_excel(dataframes: Dict[str, pd.DataFrame], output_filename: str):

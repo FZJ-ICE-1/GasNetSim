@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import GasNetSim as gns
-HYDROGEN_INDEX = 14  # GERG-2008 component index of hydrogen
+from GasNetSim.simulation.results import HYDROGEN_INDEX
 from GasNetSim.simulation.strategies import DirectStrategy
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"

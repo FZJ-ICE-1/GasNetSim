@@ -11,7 +11,7 @@ from GasNetSim.components.gas_mixture.gas_mixture import (
     calculate_gas_mixture,
     properties_are_current,
 )
-HYDROGEN_INDEX = 14  # GERG-2008 component index of hydrogen
+from GasNetSim.simulation.results import HYDROGEN_INDEX
 
 IRISH13_H2 = Path(__file__).resolve().parents[1] / "examples" / "Irish13_h2_injections"
 
