@@ -4,7 +4,6 @@ import logging
 import numpy as np
 
 from GasNetSim.simulation.convergence import (
-    FINAL_RESIDUAL_MARGIN,
     max_abs_residual,
     nodal_balance_residual,
 )
@@ -208,7 +207,7 @@ class StaggeredStrategy(Strategy):
                         "final pressures is %.3e.", next_delta,
                     )
                     continue
-                if imbalance > FINAL_RESIDUAL_MARGIN * tol:
+                if imbalance > tol:
                     continue
                 network.last_solve_result.final_residual_max = imbalance
                 logger.info(
@@ -228,5 +227,5 @@ class StaggeredStrategy(Strategy):
             f"(tolerance {self.coupling_tol:.1e}), pressure delta "
             f"{pressure_delta:.3f} Pa (tolerance {outer_pressure_tol:.1f} Pa), "
             f"nodal imbalance {imbalance:.3e} sm3/s "
-            f"(limit {FINAL_RESIDUAL_MARGIN * tol:.1e})."
+            f"(tolerance {tol:.1e})."
         )

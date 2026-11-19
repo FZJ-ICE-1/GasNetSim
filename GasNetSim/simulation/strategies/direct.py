@@ -1,7 +1,6 @@
 import logging
 
 from GasNetSim.simulation.convergence import (
-    FINAL_RESIDUAL_MARGIN,
     MIXING_TOLERANCE,
     max_abs_residual,
     max_mixing_residual,
@@ -126,10 +125,10 @@ class DirectStrategy(Strategy):
         if hasattr(problem, "final_residual"):
             final_error = max_abs_residual(problem.final_residual())
             result.final_residual_max = final_error
-            if final_error > FINAL_RESIDUAL_MARGIN * tol:
+            if final_error > tol:
                 raise RuntimeError(
                     f"Returned network has residual {final_error:.3e} sm3/s "
-                    f"(limit {FINAL_RESIDUAL_MARGIN * tol:.3e})."
+                    f"(tolerance {tol:.3e})."
                 )
         # A root with non-positive pressures satisfies the equations but is
         # not a physical state; reject it like a non-converged solve, so that

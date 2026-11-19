@@ -107,7 +107,9 @@ def colebrook_white(epsilon, d, N_re):
         ) - 1 / np.sqrt(f)
 
     f_init_guess = 0.01
-    friction_factor = fsolve(func, f_init_guess)[0]
+    # Solved to near machine precision: the flow-friction fixed point
+    # (calculate_stable_flow_rate) is iterated to a relative 1e-12.
+    friction_factor = fsolve(func, f_init_guess, xtol=1e-14)[0]
     return friction_factor
 
 

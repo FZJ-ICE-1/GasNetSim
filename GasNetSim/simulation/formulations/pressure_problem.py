@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 # change of any mole fraction.
 GAS_PROPERTY_PRESSURE_RTOL = 0.0
 GAS_PROPERTY_COMPOSITION_ATOL = 1e-10
+# Fixed-point iterations of the state at given pressures (see _settle_state).
+# Exceeding them raises: the residual is then not defined at that point.
+STATE_MAX_ITER = 50
 
 
 class PressureProblem(Problem):
@@ -41,18 +44,17 @@ class PressureProblem(Problem):
 
     Composition coupling
     --------------------
-    Composition is tracked at every evaluation, from the flows at the current
-    pressures, and the gas mixtures are rebuilt from the tracked compositions
-    before the Jacobian and residual are formed. Pipe law, demand conversion and
-    composition therefore describe the same state, and the converged x solves
-    them together. The Jacobian holds composition fixed (it has no
-    d(composition)/dp terms), so the coupling converges as a fixed point.
+    At every evaluation the state at x is settled from the start of the time
+    step (_settle_state): compositions are tracked from the flows, the gas
+    mixtures rebuilt from them, and the flows recomputed, until compositions
+    and flows agree. Pipe law, demand conversion and composition therefore
+    describe the same state, and F is a function of x alone. The Jacobian
+    holds composition fixed (it has no d(composition)/dp terms).
 
     Caching
     -------
     Each call to residual(x) or jacobian(x) triggers _compute(x), which does
-    the full evaluation: property updates → composition tracking → property
-    update from the tracked compositions → jacobian_matrix() → residual
+    the full evaluation: settled state at x → jacobian_matrix() → residual
     assembly. Results are cached by x so that the second
     call (same x) is a free lookup. This matters for Newton-Raphson which
     calls jacobian then residual for the same x every iteration.
@@ -141,6 +143,9 @@ class PressureProblem(Problem):
 
         self._t = list_to_array(init_t, use_cuda=self.use_cuda)
         self._f_target = list_to_array(init_f, use_cuda=self.use_cuda)
+        # Nodal flows as given (energy demands are re-converted from their
+        # energy flow at every evaluation, see _update_gas_state).
+        self._f_input = list_to_array(init_f, use_cuda=self.use_cuda)
 
         p_full = list_to_array(init_p, use_cuda=self.use_cuda)
         network.update_node_parameters(
@@ -154,17 +159,9 @@ class PressureProblem(Problem):
             network.update_compressor_parameters()
 
         if self.run_composition_tracking:
-            # Record the start state before seeding: the seeding pass below
-            # overwrites the nodal compositions (an initial guess for the
-            # iteration), but tracking must start from the gas actually present
-            # at the start of the step, e.g. as the initial content of pipes.
+            # Every evaluation tracks composition from the gas present at the
+            # start of the step (see _settle_state), so no seeding pass is needed.
             self._composition_tracker.record_start_compositions()
-            network.composition_initialization(
-                tracking_method=self.tracking_method,
-                time_step=self.time_step,
-                cached_batch_information=self._composition_tracker.cached_batch_information,
-                start_compositions=self._composition_tracker._start_compositions,
-            )
 
         return self._full_p_to_x(p_full)
 
@@ -222,65 +219,29 @@ class PressureProblem(Problem):
 
     def _compute(self, x: np.ndarray):
         """
-        Core evaluation: update network state for junction pressures x, then
-        return (residual, jacobian). Results are cached by x.tobytes() so
-        that the second call with the same x is free.
+        Core evaluation: bring the network to the state at junction pressures
+        x (_settle_state), then return (residual, jacobian). Results are cached
+        by x.tobytes() so that the second call with the same x is free.
         """
         cache_key = x.tobytes()
         if cache_key == self._cache_key:
             return self._cache_r, self._cache_J
 
         network = self.network
+        self._settle_state(x)
 
-        # 1. Write junction pressures into network nodes and update all
-        #    gas-mixture properties (compressibility, viscosity, etc.)
-        p_full = self._x_to_full_p(x)
-        network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t,
-            **self._gas_property_limits,
-        )
-        # Refresh flow rates at the current pressures *before* re-assigning
-        # gas-mixture nodes (inlet vs outlet).  For pipelines whose pressure
-        # drive nearly equals the slope correction (p1²−p2²−sc ≈ 0), the
-        # inlet/outlet choice depends on the sign of that tiny residual.
-        # Using stale flow rates from the previous iteration can flip the sign,
-        # leading to a self-sustaining oscillation.  This one-line refresh
-        # mirrors the legacy loop, which called update_connection_flow_rate()
-        # at the updated pressures before calling update_pipeline_parameters().
-        network.update_connection_flow_rate()
-        if network.pipelines is not None:
-            network.update_pipeline_parameters()
-        if network.resistances is not None:
-            network.update_resistance_parameters()
-        if network.compressors is not None:
-            network.update_compressor_parameters()
-
-        for connection in network.connections.values():
-            connection.inlet = network.nodes[connection.inlet_index]
-            connection.outlet = network.nodes[connection.outlet_index]
-
-        # 2. Composition tracking at the flows of this iterate, then rebuild
-        #    the gas mixtures from it so that the pipe law and the demand
-        #    conversion below see the tracked gas.
-        if self.run_composition_tracking:
-            self._composition_tracker.update()
-            self._adopt_tracked_compositions(p_full)
-
-        # 3. Assemble Jacobian and flow matrix
         j_mat, f_mat = network.jacobian_matrix(
             use_cuda=self.use_cuda, sparse_matrix=self.sparse_matrix
         )
-
-        # 4. Compute nodal flow balance residual using the target flow from the
-        #    start of the iteration. The legacy solver only refreshed
-        #    volumetric targets after forming the residual so the next Newton
-        #    step sees the updated demand/supply state.
         if self.use_cuda:
             import cupy as cp
             nodal_flow = cp.sum(f_mat, axis=1)
         else:
             nodal_flow = np.sum(f_mat, axis=1)
 
+        # Demands of the settled state: energy demands converted with the
+        # heating value of the gas now at the node.
+        self._f_target = self._nodal_flow_targets()
         delta_flow = self._f_target - nodal_flow
         residual = list_to_array(
             [
@@ -288,22 +249,6 @@ class PressureProblem(Problem):
                 for i in range(len(delta_flow))
                 if network.simulation_node_index_to_node_id(i)
                 not in self._non_junction_ids
-            ],
-            use_cuda=self.use_cuda,
-        )
-
-        # Refresh f_target after forming the residual so the next iteration
-        # uses gas-property-dependent conversions from the current state.
-        for node in network.nodes.values():
-            if node.flow_type == "volumetric":
-                node.convert_volumetric_to_energy_flow()
-            elif node.flow_type == "energy":
-                node.convert_energy_to_volumetric_flow()
-
-        self._f_target = list_to_array(
-            [
-                node.volumetric_flow if node.volumetric_flow is not None else 0.0
-                for node in network.nodes.values()
             ],
             use_cuda=self.use_cuda,
         )
@@ -316,37 +261,140 @@ class PressureProblem(Problem):
 
         return residual, self._cache_J
 
-    def _adopt_tracked_compositions(self, p_full) -> None:
-        """Rebuild the nodal gas mixtures from the tracked compositions.
+    # ------------------------------------------------------------------
+    # State at given pressures
+    # ------------------------------------------------------------------
+    #
+    # F(x) must be a function of x alone: evaluating F(x), then F(y), then
+    # F(x) again must give the same value. The state at x is therefore built
+    # from the start of the time step on every evaluation, never from what an
+    # earlier evaluation left behind: compositions start from the start-of-step
+    # state, and every quantity that depends on the state it determines
+    # (friction factor on the flow, upstream gas on the flow direction,
+    # compositions on the flows, flows on the gas properties) is iterated to
+    # its fixed point at these pressures.
 
-        The tracker keeps its own start-of-solve compositions, so the permanent
-        composition can hold the current iterate's. Skipped when nothing has
-        changed noticeably, because rebuilding evaluates the EOS at every node.
-        """
-        network = self.network
-        changed = any(
-            np.max(np.abs(node.gas_mixture.eos_composition_tmp
-                          - node.gas_mixture.eos_composition))
-            > GAS_PROPERTY_COMPOSITION_ATOL
-            for node in network.nodes.values()
+    def _settle_state(self, x) -> np.ndarray:
+        """Bring the network to the state at junction pressures x."""
+        p_full = self._x_to_full_p(x)
+        if self.run_composition_tracking:
+            self._restore_start_compositions()
+        self._update_gas_state(p_full)
+        p_full = self._apply_compressors(p_full)
+        for _ in range(STATE_MAX_ITER):
+            self._settle_flows()
+            if not self.run_composition_tracking:
+                return p_full
+            self._composition_tracker.update()
+            if not self._tracked_compositions_changed():
+                return p_full
+            self._adopt_tracked_compositions(p_full)
+        raise RuntimeError(
+            f"Flows and compositions at fixed pressures did not settle in "
+            f"{STATE_MAX_ITER} iterations."
         )
-        if not changed:
-            return
-        for node in network.nodes.values():
-            node.gas_mixture.eos_composition = node.gas_mixture.eos_composition_tmp.copy()
+
+    def _restore_start_compositions(self) -> None:
+        start = self._composition_tracker._start_compositions
+        for node_id, node in self.network.nodes.items():
+            node.gas_mixture.eos_composition = np.array(start[node_id], copy=True)
+
+    def _update_gas_state(self, p_full) -> None:
+        """Nodal gas mixtures and demands at p_full for the current nodal
+        compositions, and the gas each connection carries."""
+        network = self.network
         network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t,
+            pressure=p_full, flow=self._f_input, temperature=self._t,
             **self._gas_property_limits,
         )
+        self._assign_connection_gas()
+
+    def _apply_compressors(self, p_full):
+        """Compressor flows and outlet pressures (Network.update_compressor_parameters).
+
+        The compressor model sets each compressor's flow from the balances of
+        its end nodes, with the pipe flows at the pressures in x, and then sets
+        the outlet pressure to ratio * inlet pressure. The outlet pressure in x
+        therefore enters F only through the compressor flow. This is applied
+        once per evaluation, with settled pipe flows, so that it is a function
+        of x. Returns the pressures after the constraint.
+        """
+        network = self.network
+        if network.compressors is None:
+            return p_full
+        self._settle_flows()
+        network.update_compressor_parameters()
+        return np.array([
+            network.nodes[network.simulation_node_index_to_node_id(i)].pressure
+            for i in range(network.get_simulation_node_count())
+        ], dtype=float)
+
+    def _assign_connection_gas(self) -> None:
+        network = self.network
         if network.pipelines is not None:
             network.update_pipeline_parameters()
         if network.resistances is not None:
             network.update_resistance_parameters()
         if network.compressors is not None:
-            network.update_compressor_parameters()
+            # Gas only; compressor flows and pressures: _apply_compressors.
+            for compressor in network.compressors.values():
+                compressor.inlet = network.nodes[compressor.inlet_index]
+                compressor.outlet = network.nodes[compressor.outlet_index]
+                compressor.update_gas_mixture()
         for connection in network.connections.values():
             connection.inlet = network.nodes[connection.inlet_index]
             connection.outlet = network.nodes[connection.outlet_index]
+
+    def _settle_flows(self) -> None:
+        """Connection flows at the current pressures and gas mixtures.
+
+        Each pipe flow is iterated with the friction factor it implies, and a
+        pipe carries the gas of its upstream node, which the flow direction
+        determines; the flows are recomputed until the directions they imply
+        are those the gas was assigned by.
+        """
+        network = self.network
+        for _ in range(STATE_MAX_ITER):
+            directions = self._flow_directions()
+            if network.pipelines is not None:
+                for pipeline in network.pipelines.values():
+                    pipeline.calculate_stable_flow_rate()
+            network.update_connection_flow_rate()
+            self._assign_connection_gas()
+            if self._flow_directions() == directions:
+                return
+        raise RuntimeError(
+            f"Flow directions did not settle in {STATE_MAX_ITER} iterations."
+        )
+
+    def _flow_directions(self) -> list:
+        return [
+            0 if c.flow_rate is None else int(np.sign(c.flow_rate))
+            for c in self.network.connections.values()
+        ]
+
+    def _tracked_compositions_changed(self) -> bool:
+        return any(
+            np.max(np.abs(node.gas_mixture.eos_composition_tmp
+                          - node.gas_mixture.eos_composition))
+            > GAS_PROPERTY_COMPOSITION_ATOL
+            for node in self.network.nodes.values()
+        )
+
+    def _adopt_tracked_compositions(self, p_full) -> None:
+        """Rebuild the nodal gas mixtures from the tracked compositions."""
+        for node in self.network.nodes.values():
+            node.gas_mixture.eos_composition = node.gas_mixture.eos_composition_tmp.copy()
+        self._update_gas_state(p_full)
+
+    def _nodal_flow_targets(self):
+        return list_to_array(
+            [
+                node.volumetric_flow if node.volumetric_flow is not None else 0.0
+                for node in self.network.nodes.values()
+            ],
+            use_cuda=self.use_cuda,
+        )
 
     def _full_p_to_x(self, p_full) -> np.ndarray:
         """Extract junction pressures from the full pressure vector."""

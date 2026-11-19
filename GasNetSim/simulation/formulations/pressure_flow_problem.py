@@ -2,9 +2,8 @@ import logging
 
 import numpy as np
 
-from .pressure_problem import PressureProblem
+from .pressure_problem import PressureProblem, STATE_MAX_ITER
 from GasNetSim.components.pipeline import Pipeline, ZERO_FLOW_SMOOTHING_PA2
-from GasNetSim.components.utils.cuda_support import list_to_array
 
 logger = logging.getLogger(__name__)
 
@@ -163,46 +162,59 @@ class PressureFlowProblem(PressureProblem):
         dq_dd = c * (d_of_q**2 / 2 + delta2) / (d_of_q**2 + delta2) ** 1.25
         return dq_dd * (drive - d_of_q), dq_dd
 
-    def _set_state(self, p_j, q):
-        network = self.network
+    def _settle_state(self, x) -> np.ndarray:
+        """Bring the network to the state at x = (pressures, pipe flows).
+
+        The flows are unknowns here, so friction factors and flow directions
+        follow from them directly. Compositions are tracked from the
+        start-of-step state at these flows; with batch tracking the batches
+        move with the velocity, which depends on the gas (through Z), so
+        tracking is repeated until the compositions agree with the gas they
+        were moved with. See PressureProblem._settle_state.
+        """
+        p_j, q = self._split(x)
         p_full = self._x_to_full_p(p_j)
-        network.update_node_parameters(
-            pressure=p_full, flow=self._f_target, temperature=self._t,
-            **self._gas_property_limits,
-        )
+        if self.run_composition_tracking:
+            self._restore_start_compositions()
         for connection, q_e in zip(self._edges, q):
             connection.flow_rate = float(q_e)
-        network.update_pipeline_parameters()
-        for connection in network.connections.values():
-            connection.inlet = network.nodes[connection.inlet_index]
-            connection.outlet = network.nodes[connection.outlet_index]
+        self._update_gas_state(p_full)
+        self._update_velocities()
+        if not self.run_composition_tracking:
+            return p_full
+        for _ in range(STATE_MAX_ITER):
+            self._composition_tracker.update()
+            if not self._tracked_compositions_changed():
+                return p_full
+            self._adopt_tracked_compositions(p_full)
+            self._update_velocities()
+        raise RuntimeError(
+            f"Compositions at fixed pressures and flows did not settle in "
+            f"{STATE_MAX_ITER} iterations."
+        )
+
+    def _update_velocities(self) -> None:
         # Batch tracking moves gas with flow_velocity; derive it from this
-        # iterate's flows and pressures, as the nodal formulation does, rather
-        # than keeping the velocity of the initial guess.
+        # iterate's flows and pressures.
         for connection in self._edges:
             connection.flow_velocity = connection.calc_flow_velocity()
-        return p_full
 
     def _compute(self, x: np.ndarray):
         cache_key = x.tobytes()
         if cache_key == self._cache_key:
             return self._cache_r, self._cache_J
 
-        network = self.network
         n_j, m = self._n_j, self._m
-        p_j, q = self._split(x)
-        p_full = self._set_state(p_j, q)
-        if self.run_composition_tracking:
-            # Track at the flows of this iterate; the pipe rows below then use
-            # gas mixtures built from the tracked compositions.
-            self._composition_tracker.update()
-            self._adopt_tracked_compositions(p_full)
+        _, q = self._split(x)
+        self._settle_state(x)
 
         residual = np.zeros(n_j + m)
         jac = np.zeros((n_j + m, n_j + m))
 
-        # Node rows: f_i - (inflow - outflow); dF_i/dq_e = +1 at the inlet node,
-        # -1 at the outlet node; J = dF/dx, scaled by q_ref.
+        # Node rows: f_i - (inflow - outflow), with the demands of the settled
+        # state; dF_i/dq_e = +1 at the inlet node, -1 at the outlet node;
+        # J = dF/dx, scaled by q_ref.
+        self._f_target = self._nodal_flow_targets()
         net_in = self._net_inflow(q)
         f_target = np.asarray(self._f_target, dtype=float)
         for k, sim_idx in enumerate(self._junction_sim_indices):
@@ -230,18 +242,6 @@ class PressureFlowProblem(PressureProblem):
             if kv is not None:
                 df_dp2 = -2 * p2 - pipe.calc_slope_correction_pressure_derivative(is_inlet=False)
                 jac[n_j + e, kv] = w * df_dp2 * self._p_ref
-
-        # Refresh volumetric targets from the current gas state (as PressureProblem).
-        for node in network.nodes.values():
-            if node.flow_type == "volumetric":
-                node.convert_volumetric_to_energy_flow()
-            elif node.flow_type == "energy":
-                node.convert_energy_to_volumetric_flow()
-        self._f_target = list_to_array(
-            [node.volumetric_flow if node.volumetric_flow is not None else 0.0
-             for node in network.nodes.values()],
-            use_cuda=False,
-        )
 
         self._cache_key = cache_key
         self._cache_r = residual

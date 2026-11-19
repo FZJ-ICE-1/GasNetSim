@@ -19,7 +19,9 @@ def _solve_direct(problem, solver):
     )
 
 
-def test_scipy_lm_success_with_nonzero_residual_is_rejected():
+def test_scipy_success_flag_does_not_decide_convergence():
+    # scipy's "lm" reports success at x0 for a constant residual (its relative
+    # step criterion is met); ScipySolver judges by max|F| <= tol instead.
     class ConstantProblem:
         network = SimpleNamespace(connections={})
 
@@ -38,12 +40,36 @@ def test_scipy_lm_success_with_nonzero_residual_is_rejected():
     problem = ConstantProblem()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with pytest.raises(RuntimeError, match="Solver reported convergence with residual"):
+        with pytest.raises(RuntimeError, match="not converged"):
             _solve_direct(problem, ScipySolver(method="lm"))
     assert not any(
         isinstance(w.message, OptimizeWarning) and "Unknown solver options" in str(w.message)
         for w in caught
     )
+
+
+def test_solver_success_with_nonzero_residual_is_rejected():
+    class ConstantProblem:
+        network = SimpleNamespace(connections={})
+
+        def initial_state(self):
+            return np.array([0.0])
+
+        def residual(self, x):
+            return np.array([1.0])
+
+        def jacobian(self, x):
+            return np.array([[0.0]])
+
+        def unpack(self, x):
+            raise AssertionError("An unsolved state must not be unpacked")
+
+    class OverconfidentSolver:
+        def solve(self, **kwargs):
+            return SolveResult(kwargs["x0"], True, 0, "success")
+
+    with pytest.raises(RuntimeError, match="Solver reported convergence with residual"):
+        _solve_direct(ConstantProblem(), OverconfidentSolver())
 
 
 def test_returned_state_is_checked_after_unpack():

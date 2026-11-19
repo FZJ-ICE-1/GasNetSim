@@ -449,8 +449,8 @@ class Pipeline:
 
         return self.flow_rate
 
-    def calculate_stable_flow_rate(self, tol=0.0001):
-        return calculate_stable_flow_rate(self, tol=tol)
+    def calculate_stable_flow_rate(self):
+        return calculate_stable_flow_rate(self)
 
     def flow_rate_first_order_derivative(self, is_inlet=True):
         p1 = self.inlet.pressure

@@ -3,8 +3,6 @@
 import numpy as np
 
 
-FINAL_RESIDUAL_MARGIN = 10.0
-
 
 def max_abs_residual(residual):
     """Return infinity for a non-finite residual, rather than accepting it."""
