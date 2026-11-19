@@ -34,8 +34,10 @@ class PressureProblem(Problem):
 
     Jacobian J(x)
     -------------
-    ∂F/∂p assembled by Pipeline/Resistance/Compressor via
-    Network.jacobian_matrix().
+    ∂F/∂p, from the derivatives assembled by Pipeline/Resistance/Compressor in
+    Network.jacobian_matrix() (which returns -∂F/∂p). Friction factor,
+    compressibility and composition are held fixed, so J is exact only for
+    the pipe law and slope correction (a modified Newton iteration).
 
     Composition coupling
     --------------------
@@ -306,11 +308,13 @@ class PressureProblem(Problem):
             use_cuda=self.use_cuda,
         )
 
+        # Network.jacobian_matrix assembles -dF/dp (the derivative of the
+        # nodal outflow); Problem.jacobian returns dF/dx.
         self._cache_key = cache_key
         self._cache_r = residual
-        self._cache_J = j_mat
+        self._cache_J = -j_mat
 
-        return residual, j_mat
+        return residual, self._cache_J
 
     def _adopt_tracked_compositions(self, p_full) -> None:
         """Rebuild the nodal gas mixtures from the tracked compositions.

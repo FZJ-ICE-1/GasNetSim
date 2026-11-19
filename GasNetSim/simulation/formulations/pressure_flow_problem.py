@@ -40,7 +40,7 @@ class PressureFlowProblem(PressureProblem):
     implies. Row weights do not change the Newton step, but make one tolerance
     (in sm3/s) meaningful for both blocks.
 
-    Jacobian J(x) = -dF/dx (the sign convention of NewtonRaphsonSolver).
+    Jacobian J(x) = dF/dx (the Problem interface).
     Friction factors and gas properties are evaluated at the current iterate
     and held constant within an iteration, as in PressureProblem.
 
@@ -202,7 +202,7 @@ class PressureFlowProblem(PressureProblem):
         jac = np.zeros((n_j + m, n_j + m))
 
         # Node rows: f_i - (inflow - outflow); dF_i/dq_e = +1 at the inlet node,
-        # -1 at the outlet node; J = -dF/dx, scaled by q_ref.
+        # -1 at the outlet node; J = dF/dx, scaled by q_ref.
         net_in = self._net_inflow(q)
         f_target = np.asarray(self._f_target, dtype=float)
         for k, sim_idx in enumerate(self._junction_sim_indices):
@@ -211,24 +211,25 @@ class PressureFlowProblem(PressureProblem):
             ku = self._row_of_node.get(self._u[e])
             kv = self._row_of_node.get(self._v[e])
             if ku is not None:
-                jac[ku, n_j + e] = -self._q_ref
+                jac[ku, n_j + e] = self._q_ref
             if kv is not None:
-                jac[kv, n_j + e] = self._q_ref
+                jac[kv, n_j + e] = -self._q_ref
 
         # Pipe rows.
         for e, pipe in enumerate(self._edges):
             p1, p2 = pipe.inlet.pressure, pipe.outlet.pressure
             # Row weighting is held fixed within this Newton iteration.
             residual[n_j + e], w = self._pipe_law_residual_and_slope(pipe, q[e])
-            jac[n_j + e, n_j + e] = self._q_ref
+            # dF_e/dq_e = -w * dh/dq = -1, since w = dq/dd = 1 / (dh/dq).
+            jac[n_j + e, n_j + e] = -self._q_ref
             ku = self._row_of_node.get(self._u[e])
             kv = self._row_of_node.get(self._v[e])
             if ku is not None:
                 df_dp1 = 2 * p1 - pipe.calc_slope_correction_pressure_derivative(is_inlet=True)
-                jac[n_j + e, ku] = -w * df_dp1 * self._p_ref
+                jac[n_j + e, ku] = w * df_dp1 * self._p_ref
             if kv is not None:
                 df_dp2 = -2 * p2 - pipe.calc_slope_correction_pressure_derivative(is_inlet=False)
-                jac[n_j + e, kv] = -w * df_dp2 * self._p_ref
+                jac[n_j + e, kv] = w * df_dp2 * self._p_ref
 
         # Refresh volumetric targets from the current gas state (as PressureProblem).
         for node in network.nodes.values():
