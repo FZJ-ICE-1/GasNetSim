@@ -13,6 +13,7 @@ from typing import Mapping, Union
 import numpy as np
 from scipy.constants import atm, zero_Celsius
 
+from . import standard_conditions
 from .eos import (
     calculate_gerg2008_properties,
     convert_gerg2008_to_dictionary,
@@ -70,8 +71,8 @@ def calculate_gas_mixture(
     composition: CompositionInput,
     method: str = "GERG-2008",
     viscosity_method: str = "LBC",
-    T_ref_dens_degreeC: float = 0.0,
-    T_ref_comb_degreeC: float = 25.0,
+    T_ref_dens_degreeC: float = None,
+    T_ref_comb_degreeC: float = None,
 ) -> GasMixture:
     """
     Calculate EOS-backed gas mixture properties.
@@ -82,9 +83,16 @@ def calculate_gas_mixture(
         composition: Component mole fractions as a dictionary or GERG-2008 array.
         method: EOS method. Currently only GERG-2008 is supported.
         viscosity_method: Viscosity calculation method; defaults to density-dependent LBC.
-        T_ref_dens_degreeC: Reference temperature for standard density and volume conversions [degC].
-        T_ref_comb_degreeC: Reference temperature for heating value calculation [degC].
+        T_ref_dens_degreeC: Reference temperature for standard density and volume conversions [degC];
+            default standard_conditions.STANDARD_TEMPERATURE (0 degC), the reference of the pipe law.
+        T_ref_comb_degreeC: Reference temperature for heating value calculation [degC];
+            default standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC (25 degC).
     """
+    if T_ref_dens_degreeC is None:
+        T_ref_dens_degreeC = standard_conditions.STANDARD_TEMPERATURE - zero_Celsius
+    if T_ref_comb_degreeC is None:
+        T_ref_comb_degreeC = standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC
+    p_st = standard_conditions.STANDARD_PRESSURE
     if method != "GERG-2008":
         raise NotImplementedError(f"Gas mixture method {method!r} is not supported.")
 
@@ -111,7 +119,7 @@ def calculate_gas_mixture(
         1.0
         / eos_mixture.P
         / 1000.0
-        * atm
+        * p_st
         / ref_temp_props_K
         * eos_mixture.T
         * eos_mixture.Z
@@ -121,7 +129,7 @@ def calculate_gas_mixture(
         * eos_mixture.T
         / eos_mixture.P
         / 1e3
-        * atm
+        * p_st
         / ref_temp_props_K
         * eos_mixture.Z
     )

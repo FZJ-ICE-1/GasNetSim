@@ -14,10 +14,13 @@ from .utils.pipeline_function.flow_rate import *
 from .utils.pipeline_function.friction_factor import *
 from .utils.pipeline_function.outlet_temperature import *
 from GasNetSim.components.gas_mixture.gas_mixture import *
+from GasNetSim.components.gas_mixture import standard_conditions
+from GasNetSim.components.gas_mixture.eos.gerg2008_numba import density_numba
+from GasNetSim.components.gas_mixture.eos.gerg2008_constants import RGERG
 
-
-STANDARD_TEMPERATURE = zero_Celsius + 15  # 15 degree Celsius in Kelvin
-STANDARD_PRESSURE = 1 * atm  # 1 atm in pa
+# Standard (reference) temperature and pressure of the pipe law are those of
+# the gas mixtures (standard_conditions), so that a pipe flow in sm3/s and a
+# nodal flow converted with HHV_J_per_sm3 describe the same mass.
 
 
 class Pipeline:
@@ -127,11 +130,11 @@ class Pipeline:
         :return: Slope correction factor
         """
         specific_gravity = self.gas_mixture.specific_gravity
+        z = self.calc_average_compressibility()
         h1 = self.inlet.altitude
         h2 = self.outlet.altitude
         avg_pressure = self.calc_average_pressure()
         avg_temperature = self.calc_average_temperature()
-        z = self.gas_mixture.compressibility
 
         try:
             return (
@@ -143,6 +146,40 @@ class Pipeline:
             )
         except:
             print("Error calculating the slope correction!")
+
+    def calc_average_compressibility(self, gas_mixture=None):
+        """Compressibility factor at the pipe's average pressure and temperature.
+
+        The pipeline equation is derived with Z_avg = Z(p_avg, T_avg); a nodal
+        Z is evaluated at the node's pressure instead. The composition is that
+        of ``gas_mixture`` (default: the pipe's own, i.e. upstream, gas). Falls
+        back to the mixture's own Z if the average state is not available or
+        outside the EOS's range.
+        """
+        if gas_mixture is None:
+            gas_mixture = self.gas_mixture
+        p_avg = self.calc_average_pressure()
+        if p_avg is None or not p_avg > 0:
+            return gas_mixture.compressibility
+        t_avg = self.calc_average_temperature()
+        state = getattr(gas_mixture, "evaluated_state", None)
+        composition = state[2] if state is not None else gas_mixture.eos_composition
+        composition = np.asarray(composition, dtype=float)
+        key = composition.tobytes()
+        cache = getattr(self, "_z_avg_cache", None)
+        if cache is None or cache[0] != (p_avg, t_avg):
+            # One entry per average state, holding the (at most two) end-node
+            # compositions, so an iterate needs at most two EOS evaluations.
+            cache = self._z_avg_cache = ((p_avg, t_avg), {})
+        z = cache[1].get(key)
+        if z is None:
+            p_kpa = p_avg / 1000.0
+            molar_density = density_numba(p_kpa, t_avg, composition)
+            z = p_kpa / (molar_density * RGERG * t_avg) if molar_density > 0 else math.nan
+            if not math.isfinite(z) or z <= 0:
+                z = gas_mixture.compressibility
+            cache[1][key] = z
+        return z
 
     def calc_slope_correction_pressure_derivative(self, is_inlet=True):
         """
@@ -162,7 +199,7 @@ class Pipeline:
         p1 = self.inlet.pressure
         p2 = self.outlet.pressure
         specific_gravity = self.gas_mixture.specific_gravity
-        z = self.gas_mixture.compressibility
+        z = self.calc_average_compressibility()
         avg_temperature = self.calc_average_temperature()
         avg_pressure = self.calc_average_pressure()
 
@@ -182,15 +219,18 @@ class Pipeline:
         :return:
         """
         flow_rate = self.flow_rate
-        pb = STANDARD_PRESSURE
-        tb = STANDARD_TEMPERATURE
+        pb = standard_conditions.STANDARD_PRESSURE
+        tb = standard_conditions.STANDARD_TEMPERATURE
         if flow_rate is not None:
             cross_section = math.pi * (self.diameter / 2) ** 2
+            # Actual volume flow at the pipe's average state: real gas there,
+            # ideal gas at standard conditions (Z_st = 1, as in the pipe law).
             return (
                 flow_rate
                 * pb
                 / tb
                 * self.calc_average_temperature()
+                * self.calc_average_compressibility()
                 / self.calc_average_pressure()
                 / cross_section
             )
@@ -203,16 +243,11 @@ class Pipeline:
         :return: Reynolds number
         """
         if self.flow_rate is not None:
-            flow_velocity = abs(self.calc_flow_velocity() / self.conversion_factor)
-            # if np.isnan(reynold_number(diameter=self.diameter, velocity=flow_velocity,
-            #                       rho=self.gas_mixture.density, viscosity=self.gas_mixture.viscosity)):
-            #     print(self.flow_rate, self.diameter, flow_velocity, self.gas_mixture.density, self.gas_mixture.viscosity)
-            return reynolds_number(
-                diameter=self.diameter,
-                velocity=flow_velocity,
-                rho=self.gas_mixture.density,
-                viscosity=self.gas_mixture.viscosity,
-            )
+            # Re = rho v D / mu = 4 m / (pi D mu): the mass flow is the same at
+            # every state in the pipe, so this needs no density or velocity at
+            # any particular pressure. Only the viscosity depends on the state.
+            mass_flow = abs(self.flow_rate / self.conversion_factor) * self.gas_mixture.standard_density
+            return 4.0 * mass_flow / (math.pi * self.diameter * self.gas_mixture.viscosity)
         else:
             # if the flow rate cannot be calculated yet, set the Reynolds number to be 1e7
             return 1e7
@@ -279,8 +314,8 @@ class Pipeline:
             return hagen_poiseuille(N_re=self.calculate_reynolds_number())
 
     def calculate_fictitious_resistance(self):
-        tb = STANDARD_TEMPERATURE
-        pb = STANDARD_PRESSURE
+        tb = standard_conditions.STANDARD_TEMPERATURE
+        pb = standard_conditions.STANDARD_PRESSURE
         d = self.diameter
         length = self.length
         e = self.efficiency
@@ -293,8 +328,8 @@ class Pipeline:
         :return: Gas pipeline physical characteristics
         """
 
-        tb = STANDARD_TEMPERATURE  # Temperature base, 15 Celsius
-        pb = STANDARD_PRESSURE  # Pressure base, 1 atm
+        tb = standard_conditions.STANDARD_TEMPERATURE  # Temperature base (0 degC by default)
+        pb = standard_conditions.STANDARD_PRESSURE  # Pressure base (1 atm)
         d = self.diameter
         length = self.length
         # avg_temperature = self.calc_average_temperature()
@@ -314,7 +349,7 @@ class Pipeline:
 
     def calculate_coefficient_for_iteration(self):
         avg_temperature = self.calc_average_temperature()
-        z = self.gas_mixture.compressibility
+        z = self.calc_average_compressibility()
         f = self.calculate_pipe_friction_factor()
         if f is None:
             f = 0.01
@@ -539,12 +574,7 @@ class Resistance:
         :return: Mass flow rate [kg/s]
         """
         q = self.calc_flow_rate()
-        gas_rho = calculate_gas_mixture(
-            composition=self.gas_mixture.composition,
-            pressure=STANDARD_PRESSURE,
-            temperature=STANDARD_TEMPERATURE,
-        ).density
-        return q * gas_rho
+        return q * self.gas_mixture.standard_density
 
     def calc_pipe_outlet_temp(self):
         """
@@ -634,12 +664,7 @@ class LinearResistance:
         :return: Mass flow rate [kg/s]
         """
         q = self.calc_flow_rate()
-        gas_rho = calculate_gas_mixture(
-            composition=self.gas_mixture.composition,
-            pressure=STANDARD_PRESSURE,
-            temperature=STANDARD_TEMPERATURE,
-        ).density
-        return q * gas_rho
+        return q * self.gas_mixture.standard_density
 
     def calc_pipe_outlet_temp(self):
         """
@@ -714,12 +739,7 @@ class ShortPipe:
         :return: Mass flow rate [kg/s]
         """
         q = self.calc_flow_rate()
-        gas_rho = calculate_gas_mixture(
-            composition=self.gas_mixture.composition,
-            pressure=STANDARD_PRESSURE,
-            temperature=STANDARD_TEMPERATURE,
-        ).density
-        return q * gas_rho
+        return q * self.gas_mixture.standard_density
 
     def calc_pipe_outlet_temp(self):
         """

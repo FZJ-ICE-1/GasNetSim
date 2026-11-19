@@ -177,6 +177,31 @@ class CompositionTracker:
     # Propagation strategies (all single-pass)
     # ------------------------------------------------------------------
 
+    def _seed_nodal_supplies(self, composition_sum, flow_sum) -> None:
+        """Add the gas injected at junction nodes to their mixing sums.
+
+        A junction with a negative nodal flow (a supply entered as negative
+        demand, e.g. storage withdrawal, an import or a production site)
+        injects its own gas (Node.supply_gas_mixture). It mixes with whatever
+        the pipes bring, so it is counted before the edges are processed; the
+        node's composition starts as that gas, so that a pure source passes it
+        on and edges into the node dilute it. Reference and shortpipe-inlet
+        nodes keep their fixed composition and are not seeded.
+        """
+        network = self.network
+        non_junction = network.non_junction_nodes
+        for node_id, node in network.nodes.items():
+            if node_id in non_junction:
+                continue
+            supply = node.volumetric_flow
+            if supply is None or not supply < 0:
+                continue
+            composition = node.supply_gas_mixture.eos_composition
+            idx = network.node_id_to_simulation_node_index(node_id)
+            composition_sum[:, idx] += composition * -supply
+            flow_sum[idx] += -supply
+            node.gas_mixture.eos_composition_tmp = np.array(composition, copy=True)
+
     def _propagate_simple_mixing(self, edge_order: list) -> np.ndarray:
         """
         Flow-weighted mixing: outflow composition = upstream node composition.
@@ -190,6 +215,7 @@ class CompositionTracker:
 
         composition_sum = np.zeros((_N_SPECIES, n_nodes))
         flow_sum = np.zeros(n_nodes)
+        self._seed_nodal_supplies(composition_sum, flow_sum)
 
         for conn_id in edge_order:
             connection = network.connections[conn_id]
@@ -257,6 +283,7 @@ class CompositionTracker:
         for _ in range(max_inner_iter):
             composition_sum = np.zeros((_N_SPECIES, n_nodes))
             flow_sum = np.zeros(n_nodes)
+            self._seed_nodal_supplies(composition_sum, flow_sum)
 
             for conn_id in edge_order:
                 connection = network.connections[conn_id]
@@ -323,6 +350,7 @@ class CompositionTracker:
         non_junction = network.non_junction_nodes
         composition_sum = np.zeros((_N_SPECIES, n_nodes))
         flow_sum = np.zeros(n_nodes)
+        self._seed_nodal_supplies(composition_sum, flow_sum)
 
         for conn_id in edge_order:
             connection = network.connections[conn_id]
