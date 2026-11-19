@@ -187,6 +187,68 @@ def batch_tracking(
     )
 
 
+def averaged_batch_outflow(
+        time_step,
+        velocity,
+        length,
+        inflow_composition,
+        outflow_composition,
+        batch_location_history,
+        composition_history,
+):
+    """
+    Mean composition of the gas that leaves a pipe during one time step.
+
+    Evaluated on the batch state at the start of the step (before
+    ``batch_tracking`` advances it): the gas that crosses the discharge end in
+    the step is the last ``|velocity| * time_step`` metres before it, made of
+    the retained discharge-end gas (``outflow_composition``) and the batches
+    behind it; if that distance exceeds the pipe length, the remainder is gas
+    entering during the step (``inflow_composition``). The segments are weighted
+    by length (volume at pipe conditions).
+
+    Unlike the discharge-end composition at the end of the step, which jumps
+    when a batch boundary crosses the outlet, this mean is continuous in the
+    velocity, and every batch that leaves in the step is counted.
+
+    :param time_step: Time step [s].
+    :param velocity: Gas velocity [m/s], positive for forward flow.
+    :param length: Pipeline length [m].
+    :param inflow_composition: Composition entering at the upstream end.
+    :param outflow_composition: Composition retained at the discharge end.
+    :param batch_location_history: Batch head locations at the start of the step.
+    :param composition_history: Batch compositions, in the same order.
+    :return: Mean composition (array) of the gas leaving during the step.
+    """
+    outflow = np.asarray(outflow_composition, dtype=float)
+    if not velocity:
+        return outflow
+    locations = np.asarray(batch_location_history, dtype=float)
+    compositions = [np.asarray(c, dtype=float) for c in composition_history]
+    if velocity < 0:
+        # Mirror reverse flow (discharge at x = 0) onto forward flow.
+        locations = (length - locations)[::-1]
+        compositions = compositions[::-1]
+    window_start = length - abs(velocity) * time_step
+
+    # Start-of-step content from the discharge end: the retained outlet gas
+    # ahead of the first batch head, then each batch back to the next head.
+    heads = list(locations) + [0.0]
+    segments = [(heads[0] if len(locations) else 0.0, length, outflow)]
+    segments += [(heads[i + 1], heads[i], compositions[i]) for i in range(len(compositions))]
+
+    total = 0.0
+    mixed = np.zeros_like(outflow)
+    for start, end, composition in segments:
+        overlap = max(0.0, min(end, length) - max(start, window_start))
+        mixed += overlap * composition
+        total += overlap
+    if window_start < 0:
+        mixed += -window_start * np.asarray(inflow_composition, dtype=float)
+        total += -window_start
+    return mixed / total if total > 0 else outflow
+
+
 def clean_boundary_batches(
         outflow_composition,
         batch_location_history,

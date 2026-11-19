@@ -4,20 +4,15 @@ import networkx as nx
 import numpy as np
 
 from GasNetSim.components.pipeline import Pipeline
-from GasNetSim.components.utils.utils import (
-    batch_tracking,
-    gas_composition_tracking,
-)
+from GasNetSim.components.utils.utils import averaged_batch_outflow, batch_tracking
 
 logger = logging.getLogger(__name__)
 
+
+class FlowCycleError(ValueError):
+    """Flow directions form a cycle, so no topological order exists."""
+
 _N_SPECIES = 21  # number of EOS composition entries
-
-
-def _allclose_with_nan(a, b, rtol=1e-3, atol=1e-4):
-    nan_equal = np.isnan(a) & np.isnan(b)
-    close_equal = np.isclose(a, b, rtol=rtol, atol=atol, equal_nan=False)
-    return bool(np.all(nan_equal | close_equal))
 
 
 class CompositionTracker:
@@ -33,9 +28,10 @@ class CompositionTracker:
 
     Caching
     -------
-    The topological order is rebuilt only when the sign of flow_velocity changes
-    on any edge (i.e. a pipe reversal). For most Newton iterations the cached
-    order is reused, saving one full NetworkX graph construction per iteration.
+    The topological order is rebuilt only when the sign of flow_rate changes
+    on any edge, including transitions to or from zero. For most Newton
+    iterations the cached order is reused, saving one full NetworkX graph
+    construction per iteration.
 
     Single-pass correctness
     -----------------------
@@ -50,7 +46,7 @@ class CompositionTracker:
     """
 
     def __init__(self, network, tracking_method: str, time_step: int,
-                 cached_batch_information: dict):
+                 cached_batch_information: dict, start_compositions=None):
         self.network = network
         self.tracking_method = tracking_method
         self.time_step = time_step
@@ -61,15 +57,33 @@ class CompositionTracker:
         self._cached_edge_order: list | None = None
         self._cached_flow_signs: dict = {}  # conn_id → -1 | 0 | 1
 
+        # Nodal compositions at the start of the solve: given, or recorded on
+        # the first update(). The solve may overwrite
+        # node.gas_mixture.eos_composition with tracked compositions between
+        # updates (so that the hydraulics see them), while every update() must
+        # start again from this state: source nodes keep it, no_mixing pipes
+        # discharge it, and batch tracking seeds pipe boundaries from it.
+        self._start_compositions: dict | None = (
+            None if start_compositions is None
+            else {k: np.array(v, copy=True) for k, v in start_compositions.items()}
+        )
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def record_start_compositions(self) -> None:
+        """Record the network's current nodal compositions as the start state."""
+        self._start_compositions = {
+            node_id: np.array(node.gas_mixture.eos_composition, copy=True)
+            for node_id, node in self.network.nodes.items()
+        }
 
     def update(self) -> np.ndarray:
         """
         Propagate composition through the network in one topological pass.
 
-        Resets node.gas_mixture.eos_composition_tmp to the current permanent
+        Resets node.gas_mixture.eos_composition_tmp to the start-of-solve
         composition before propagating, then overwrites it with the new
         flow-weighted result for each node that has inflow.
 
@@ -81,17 +95,56 @@ class CompositionTracker:
         """
         network = self.network
 
-        # Reset tmp to the current permanent composition so that source nodes
-        # (no incoming flow) keep their own composition.
-        for node in network.nodes.values():
-            node.gas_mixture.eos_composition_tmp = node.gas_mixture.eos_composition.copy()
+        if self._start_compositions is None:
+            self.record_start_compositions()
 
-        # Restore batch history snapshot before each pass so the batch state
-        # isn't advanced multiple times within one Newton iteration.
+        # Reset tmp to the start-of-solve composition so that source nodes
+        # (no incoming flow) keep their own composition.
+        for node_id, node in network.nodes.items():
+            node.gas_mixture.eos_composition_tmp = self._start_compositions[node_id].copy()
+
+        # Restore the batch state so it is not advanced more than once per
+        # Newton iteration.  outflow_composition is part of that state: a
+        # candidate iterate may push a batch across the outlet and set it, and
+        # a later iterate that does not must not inherit the earlier value.
         if self.tracking_method == "batch_tracking" and network.pipelines is not None:
             for i, pipeline in network.pipelines.items():
-                pipeline.batch_location_history = self.cached_batch_information[i][0][:]
-                pipeline.composition_history = self.cached_batch_information[i][1][:]
+                cached = self.cached_batch_information[i]
+                pipeline.batch_location_history = cached[0][:]
+                pipeline.composition_history = cached[1][:]
+                if len(cached) > 2:
+                    pipeline.outflow_composition = (
+                        None if cached[2] is None else np.array(cached[2], copy=True)
+                    )
+                if len(cached) > 3:
+                    pipeline._boundary_outflow_compositions = {
+                        node_id: np.array(composition, copy=True)
+                        for node_id, composition in cached[3].items()
+                    }
+
+            # Select the retained composition at the physical discharge end.
+            # Each pipe stores both boundary values, because forward and reverse
+            # flow discharge from different ends.
+            for pipeline in network.pipelines.values():
+                discharge_id = (
+                    pipeline.outlet_index
+                    if self._flow_sign(pipeline) >= 0
+                    else pipeline.inlet_index
+                )
+                boundaries = getattr(
+                    pipeline, "_boundary_outflow_compositions", None
+                )
+                if boundaries is None:
+                    boundaries = {}
+                    pipeline._boundary_outflow_compositions = boundaries
+                for node_id in (pipeline.inlet_index, pipeline.outlet_index):
+                    if node_id not in boundaries:
+                        boundaries[node_id] = np.array(
+                            self._start_compositions[node_id], copy=True
+                        )
+                pipeline.outflow_composition = np.array(
+                    boundaries[discharge_id], copy=True
+                )
 
         edge_order = self._get_edge_order()
 
@@ -124,20 +177,45 @@ class CompositionTracker:
     # ------------------------------------------------------------------
 
     def _flow_sign(self, connection) -> int:
-        v = connection.flow_velocity
-        if v is None:
+        """Direction of transport through a connection.
+
+        Derived from the flow rate, not the velocity: ShortPipe and Compressor
+        report a velocity of zero (and have no such attribute at all before the
+        first solve) whatever the sign of their flow, so a velocity-based test
+        silently treats every reverse pass-through as forward.  Velocity is
+        still the right quantity for batch displacement inside a pipeline, and
+        is read separately there.
+        """
+        rate = getattr(connection, "flow_rate", None)
+        if rate is None:
+            rate = getattr(connection, "flow_velocity", None)
+        if rate is None or rate == 0:
             return 0
-        return 1 if v >= 0 else -1
+        if not np.isfinite(rate):
+            raise ValueError(
+                f"Connection has a non-finite flow rate/velocity: {rate!r}"
+            )
+        return 1 if rate >= 0 else -1
 
     def _flow_directions_changed(self) -> bool:
-        for conn_id, connection in self.network.connections.items():
-            if self._cached_flow_signs.get(conn_id) != self._flow_sign(connection):
-                return True
-        return False
+        current_flow_signs = {
+            conn_id: self._flow_sign(connection)
+            for conn_id, connection in self.network.connections.items()
+        }
+        return current_flow_signs != self._cached_flow_signs
 
     def _get_edge_order(self) -> list:
         if self._cached_edge_order is None or self._flow_directions_changed():
-            self._rebuild_edge_order()
+            try:
+                self._rebuild_edge_order()
+            except FlowCycleError:
+                # An intermediate Newton iterate can carry circular flows that the
+                # converged state does not; aborting the solve there would end
+                # the time step. Keep the previous order (compositions of the
+                # previous iterate) until the flows are acyclic again.
+                if self._cached_edge_order is None:
+                    raise
+                logger.debug("Flow directions form a cycle; keeping previous order.")
         return self._cached_edge_order
 
     def _rebuild_edge_order(self):
@@ -146,6 +224,11 @@ class CompositionTracker:
         edge_index = {}
 
         for conn_id, connection in connections.items():
+            # Propagation skips zero-flow connections, so they must not appear
+            # in the ordering graph either: a loop of idle pipes otherwise
+            # raises a cycle error despite carrying no composition at all.
+            if self._flow_sign(connection) == 0:
+                continue
             sign = self._flow_sign(connection)
             if sign >= 0:
                 u, v = connection.inlet_index, connection.outlet_index
@@ -155,7 +238,7 @@ class CompositionTracker:
             edge_index[(u, v, conn_id)] = conn_id
 
         if not nx.is_directed_acyclic_graph(G):
-            raise ValueError(
+            raise FlowCycleError(
                 "Flow directions form a cycle — cannot determine topological order. "
                 "Check for bidirectional flow loops."
             )
@@ -264,79 +347,60 @@ class CompositionTracker:
         where ShortPipe/Compressor cache outflow_composition = inlet composition
         at construction.
 
-        At a junction receiving any non-Pipeline inflow carrying a different
-        composition, the node's fixed-point composition is the flow-weighted
-        average of those external contributions. Single-pass does not reach
-        that fixed point because Pipeline edges self-reference the node's own
-        composition, so we iterate until the nodal composition matrix stops
-        changing — mirroring the `while to_update` loop in the original
-        `calculate_nodal_inflow_states`.
+        Pipeline outflow is fixed for the duration of the pass. Non-Pipeline
+        connections pass through the upstream node composition. Because the
+        edges are topologically ordered, immediately finalising each downstream
+        node makes a single pass sufficient even for chains of pass-through
+        connections.
         """
         network = self.network
         n_nodes = network.get_simulation_node_count()
         non_junction = network.non_junction_nodes
 
-        prev_nodal = np.zeros((_N_SPECIES, n_nodes))
-        max_inner_iter = 100
-        nodal_composition = prev_nodal
+        composition_sum = np.zeros((_N_SPECIES, n_nodes))
+        flow_sum = np.zeros(n_nodes)
+        self._seed_nodal_supplies(composition_sum, flow_sum)
 
-        for _ in range(max_inner_iter):
-            composition_sum = np.zeros((_N_SPECIES, n_nodes))
-            flow_sum = np.zeros(n_nodes)
-            self._seed_nodal_supplies(composition_sum, flow_sum)
+        for conn_id in edge_order:
+            connection = network.connections[conn_id]
+            flow_rate = connection.flow_rate
+            if not flow_rate:
+                continue
 
-            for conn_id in edge_order:
-                connection = network.connections[conn_id]
-                flow_rate = connection.flow_rate
-                if not flow_rate:
-                    continue
+            if self._flow_sign(connection) >= 0:
+                upstream_id = connection.inlet_index
+                downstream_id = connection.outlet_index
+            else:
+                upstream_id = connection.outlet_index
+                downstream_id = connection.inlet_index
 
-                if self._flow_sign(connection) >= 0:
-                    upstream_id = connection.inlet_index
-                    downstream_id = connection.outlet_index
-                else:
-                    upstream_id = connection.outlet_index
-                    downstream_id = connection.inlet_index
-
-                if isinstance(connection, Pipeline):
-                    # Pipeline under no_mixing: outflow is the downstream
-                    # node's current composition (pipe leaves contents alone).
-                    outflow_comp = (
-                        network.nodes[downstream_id].gas_mixture.eos_composition_tmp
-                    )
-                else:
-                    # ShortPipe / Compressor / Resistance: outflow carries the
-                    # upstream composition, regardless of tracking method.
-                    outflow_comp = (
-                        network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-                    )
-
-                abs_flow = abs(flow_rate)
-                ds_idx = network.node_id_to_simulation_node_index(downstream_id)
-                composition_sum[:, ds_idx] += outflow_comp * abs_flow
-                flow_sum[ds_idx] += abs_flow
-
-            with np.errstate(divide="ignore", invalid="ignore"):
-                nodal_composition = np.where(
-                    flow_sum > 0,
-                    composition_sum / flow_sum,
-                    np.nan,
+            if isinstance(connection, Pipeline):
+                # The pipe leaves its contents alone, so it discharges whatever
+                # was already at its downstream end. Read the start-of-solve
+                # composition: feeding the running mixture back makes the
+                # receiving node its own input and produces artificial drift.
+                outflow_comp = self._start_compositions[downstream_id]
+            else:
+                outflow_comp = (
+                    network.nodes[upstream_id].gas_mixture.eos_composition_tmp
                 )
 
-            # Write back to junction nodes so the next inner iteration sees
-            # the updated composition via eos_composition_tmp.
-            for sim_idx in range(n_nodes):
-                col = nodal_composition[:, sim_idx]
-                if np.any(np.isnan(col)):
-                    continue
-                node_id = network.simulation_node_index_to_node_id(sim_idx)
-                if node_id in non_junction:
-                    continue
-                network.nodes[node_id].gas_mixture.eos_composition_tmp = col
+            abs_flow = abs(flow_rate)
+            ds_idx = network.node_id_to_simulation_node_index(downstream_id)
+            composition_sum[:, ds_idx] += outflow_comp * abs_flow
+            flow_sum[ds_idx] += abs_flow
 
-            if _allclose_with_nan(nodal_composition, prev_nodal):
-                break
-            prev_nodal = nodal_composition
+            if downstream_id not in non_junction:
+                network.nodes[downstream_id].gas_mixture.eos_composition_tmp = (
+                    composition_sum[:, ds_idx] / flow_sum[ds_idx]
+                )
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            nodal_composition = np.where(
+                flow_sum > 0,
+                composition_sum / flow_sum,
+                np.nan,
+            )
 
         return nodal_composition
 
@@ -347,7 +411,6 @@ class CompositionTracker:
         """
         network = self.network
         n_nodes = network.get_simulation_node_count()
-        non_junction = network.non_junction_nodes
         composition_sum = np.zeros((_N_SPECIES, n_nodes))
         flow_sum = np.zeros(n_nodes)
         self._seed_nodal_supplies(composition_sum, flow_sum)
@@ -373,7 +436,7 @@ class CompositionTracker:
                 ds_idx = network.node_id_to_simulation_node_index(downstream_id)
                 composition_sum[:, ds_idx] += outflow_comp * abs_flow
                 flow_sum[ds_idx] += abs_flow
-                if flow_sum[ds_idx] > 0 and downstream_id not in non_junction:
+                if downstream_id not in network.non_junction_nodes:
                     network.nodes[downstream_id].gas_mixture.eos_composition_tmp = (
                         composition_sum[:, ds_idx] / flow_sum[ds_idx]
                     )
@@ -386,13 +449,34 @@ class CompositionTracker:
             if sign >= 0:
                 upstream_id = connection.inlet_index
                 downstream_id = connection.outlet_index
-                inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-                outflow_comp = network.nodes[downstream_id].gas_mixture.eos_composition_tmp
             else:
                 upstream_id = connection.outlet_index
                 downstream_id = connection.inlet_index
-                inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-                outflow_comp = network.nodes[downstream_id].gas_mixture.eos_composition_tmp
+            inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
+            # batch_tracking() returns this value unchanged when no batch
+            # reaches the outlet within the time step, so it must describe the
+            # gas currently at the discharge end.  It is seeded and restored in
+            # update().  Two things it must NOT be: the downstream node's
+            # composition (that already contains anything injected there, so an
+            # electrolyzer feeding the node reappears as this pipe's own
+            # discharge), or composition_history[0] (the batch list starts
+            # empty, so its oldest entry is the newest gas admitted at the
+            # inlet, not gas that has reached the outlet).
+            outflow_comp = np.asarray(connection.outflow_composition, dtype=float)
+            # Gas delivered to the downstream node in this step (from the
+            # start-of-step state); see Network.simulation(batch_outflow=...).
+            if getattr(network, "batch_outflow", "end_of_step") == "time_averaged":
+                delivered_comp = averaged_batch_outflow(
+                    self.time_step,
+                    velocity,
+                    connection.length,
+                    inflow_comp,
+                    outflow_comp,
+                    connection.batch_location_history,
+                    connection.composition_history,
+                )
+            else:
+                delivered_comp = None
 
             (
                 connection.batch_location_history,
@@ -408,22 +492,28 @@ class CompositionTracker:
                 connection.composition_history,
             )
             connection.outflow_composition = outflow_comp
+            connection._boundary_outflow_compositions[downstream_id] = np.array(
+                outflow_comp, copy=True
+            )
+            if delivered_comp is None:
+                delivered_comp = outflow_comp
 
             if not flow_rate:
                 continue
 
             abs_flow = abs(flow_rate)
             ds_idx = network.node_id_to_simulation_node_index(downstream_id)
-            composition_sum[:, ds_idx] += outflow_comp * abs_flow
+            composition_sum[:, ds_idx] += delivered_comp * abs_flow
             flow_sum[ds_idx] += abs_flow
-
-            # Immediately update so downstream edges see the fresh composition
-            # — but never overwrite a reference / shortpipe-inlet node, whose
-            # composition is fixed by the supply.
-            if flow_sum[ds_idx] > 0 and downstream_id not in non_junction:
+            if downstream_id not in network.non_junction_nodes:
                 network.nodes[downstream_id].gas_mixture.eos_composition_tmp = (
                     composition_sum[:, ds_idx] / flow_sum[ds_idx]
                 )
+            # Finalise the downstream node so edges further downstream see it.
+            # Safe because the edge order groups edges by source node in
+            # topological order -- every edge into a node is processed before any
+            # edge out of it -- and because the edge rule above reads only this
+            # pipe's own state, never the node it discharges into.
 
         with np.errstate(divide="ignore", invalid="ignore"):
             nodal_composition = np.where(

@@ -10,6 +10,8 @@ class SolveResult:
     converged: bool
     n_iter: int
     message: str
+    equation_residual_max: float = None
+    final_residual_max: float = None
 
 
 class Solver(ABC):

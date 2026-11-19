@@ -40,6 +40,9 @@ class ScipySolver(Solver):
     def solve(self, residual_fn, jacobian_fn, x0, tol, max_iter):
         # Methods that use the Jacobian
         uses_jacobian = self.method in ("hybr", "lm")
+        # MINPACK hybr and df-sane count function evaluations; the other
+        # methods use maxiter. Keep caller-supplied options authoritative.
+        limit_option = "maxfev" if self.method in ("hybr", "df-sane") else "maxiter"
 
         result = optimize.root(
             residual_fn,
@@ -47,7 +50,7 @@ class ScipySolver(Solver):
             jac=jacobian_fn if uses_jacobian else None,
             method=self.method,
             tol=tol,
-            options={"maxfev": max_iter, **self.options},
+            options={limit_option: max_iter, **self.options},
             **self.root_kwargs,
         )
 

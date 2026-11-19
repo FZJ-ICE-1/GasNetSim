@@ -95,6 +95,13 @@ class Pipeline:
         self.composition_history = np.array([])
         self.batch_location_history = np.array([])
         self.outflow_composition = None
+        # Batch tracking needs a distinct retained composition at each end.
+        # A single outflow value is insufficient when the flow reverses: the
+        # new discharge end must expose the gas resident at that boundary, not
+        # the last value discharged from the opposite end.
+        # Filled lazily when batch tracking starts, using the then-current
+        # permanent nodal compositions as the pipe's initial boundary state.
+        self._boundary_outflow_compositions = {}
 
     def update_gas_mixture(self):
         if self.flow_rate is None or self.flow_rate >= 0:

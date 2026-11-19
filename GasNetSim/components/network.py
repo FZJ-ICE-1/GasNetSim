@@ -43,6 +43,9 @@ from .utils.initialization_strategies import INITIALIZATION_STRATEGIES
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Rules for the gas a pipe delivers per batch-tracking step (Network.simulation).
+BATCH_OUTFLOW_RULES = ("end_of_step", "time_averaged")
+
 
 class Network:
     """
@@ -90,6 +93,10 @@ class Network:
         self.run_composition_initialization = run_composition_initialization
         self.initialization_strategy = initialization_strategy
         self.initialization_kwargs = initialization_kwargs or {}
+        self.last_solve_result = None
+        # Gas a pipe delivers to its downstream node per batch-tracking step;
+        # see simulation(batch_outflow=...).
+        self.batch_outflow = "end_of_step"
 
         if base_composition is not None:
             self.base_composition = base_composition
@@ -452,12 +459,18 @@ class Network:
         tracking_method="simple_mixing",
         time_step=3600,
         cached_batch_information=None,
+        start_compositions=None,
     ):
         """
         Seed nodal compositions by one topological propagation pass over the
         initial flow-direction DAG. Skipped when
         ``run_composition_initialization`` is False or when the network has no
         connections.
+
+        ``start_compositions`` ({node_id: EOS composition}) is the state the
+        pass starts from; by default the current nodal compositions. A caller
+        that repeats the pass within one time step (StaggeredStrategy) passes
+        the start-of-step state, so that each pass does not build on the last.
         """
         if not self.run_composition_initialization:
             return None
@@ -474,6 +487,14 @@ class Network:
                     i: (
                         pipeline.batch_location_history.copy(),
                         pipeline.composition_history.copy(),
+                        None if pipeline.outflow_composition is None
+                        else np.array(pipeline.outflow_composition, copy=True),
+                        {
+                            node_id: np.array(composition, copy=True)
+                            for node_id, composition in getattr(
+                                pipeline, "_boundary_outflow_compositions", {}
+                            ).items()
+                        },
                     )
                     for i, pipeline in self.pipelines.items()
                 }
@@ -491,6 +512,7 @@ class Network:
             tracking_method=tracking_method,
             time_step=time_step,
             cached_batch_information=cached_batch_information,
+            start_compositions=start_compositions,
         )
         nodal_composition = tracker.update()
 
@@ -922,9 +944,28 @@ class Network:
         coupling_max_iter=20,
         coupling_tol=1e-4,
         outer_pressure_tol=None,
-        composition_relaxation_factor=0.5,
+        composition_relaxation_factor=1.0,
+        batch_outflow=None,
     ):
+        """Steady-state solve.
+
+        ``batch_outflow`` (batch tracking only) sets the gas a pipe delivers to
+        its downstream node in a time step, and is kept on the network
+        (``self.batch_outflow``) for later solves:
+        "end_of_step" (default) - the gas at the discharge end after the step,
+        i.e. the last batch that crossed it; "time_averaged" - the
+        length-weighted mean of all gas that crossed it during the step
+        (``averaged_batch_outflow``), which counts every batch that leaves and
+        is continuous in the flow. Only the delivered gas differs; the batches
+        retained in the pipe are the same. None keeps the current setting."""
         from GasNetSim.simulation.strategies import DirectStrategy, StaggeredStrategy
+
+        if batch_outflow is not None:
+            if batch_outflow not in BATCH_OUTFLOW_RULES:
+                raise ValueError(
+                    f"Unknown batch_outflow {batch_outflow!r}; choose from {BATCH_OUTFLOW_RULES}."
+                )
+            self.batch_outflow = batch_outflow
 
         common = dict(
             max_iter=max_iter,

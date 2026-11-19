@@ -1,5 +1,13 @@
 import logging
 
+from GasNetSim.simulation.convergence import (
+    FINAL_RESIDUAL_MARGIN,
+    MIXING_TOLERANCE,
+    max_abs_residual,
+    max_mixing_residual,
+    nonpositive_pressure_nodes,
+)
+
 from GasNetSim.simulation.formulations import PressureProblem
 from GasNetSim.simulation.solvers import NewtonRaphsonSolver
 
@@ -23,11 +31,16 @@ class DirectStrategy(Strategy):
         from the network and the solve-time configuration.
     solver : Solver, optional
         Custom Solver instance.  If None, NewtonRaphsonSolver is used.
+    run_composition_tracking : bool
+        Passed to the problem built when ``problem`` is None. False keeps the
+        nodal compositions fixed during the solve (the pressure step of
+        StaggeredStrategy, which owns the composition updates).
     """
 
-    def __init__(self, problem=None, solver=None):
+    def __init__(self, problem=None, solver=None, run_composition_tracking=True):
         self.problem = problem
         self.solver = solver
+        self.run_composition_tracking = run_composition_tracking
 
     def solve(
         self,
@@ -51,6 +64,7 @@ class DirectStrategy(Strategy):
                 sparse_matrix=sparse_matrix,
                 tracking_method=tracking_method,
                 time_step=time_step,
+                run_composition_tracking=self.run_composition_tracking,
             )
         if solver is None:
             solver = NewtonRaphsonSolver(
@@ -71,8 +85,52 @@ class DirectStrategy(Strategy):
                 f"Simulation not converged in {result.n_iter} iteration(s)!"
             )
 
+        # SciPy and custom solvers have different success criteria. Apply the
+        # formulation's own tolerance before accepting any solver's result.
+        equation_error = max_abs_residual(problem.residual(result.x))
+        result.equation_residual_max = equation_error
+        if equation_error > tol:
+            raise RuntimeError(
+                f"Solver reported convergence with residual {equation_error:.3e} "
+                f"sm3/s (tolerance {tol:.3e})."
+            )
+
         logger.info("Simulation converges in %d iteration(s).", result.n_iter)
         problem.unpack(result.x)
+
+        # This reads the returned pressures, flows and converted demands. It
+        # deliberately does not call residual(x), whose cached value predates
+        # unpack, or run composition tracking again (which can move batches).
+        if hasattr(problem, "final_residual"):
+            final_error = max_abs_residual(problem.final_residual())
+            result.final_residual_max = final_error
+            if final_error > FINAL_RESIDUAL_MARGIN * tol:
+                raise RuntimeError(
+                    f"Returned network has residual {final_error:.3e} sm3/s "
+                    f"(limit {FINAL_RESIDUAL_MARGIN * tol:.3e})."
+                )
+        # A root with non-positive pressures satisfies the equations but is
+        # not a physical state; reject it like a non-converged solve, so that
+        # it is never recorded or used as a warm start.
+        nonpositive = nonpositive_pressure_nodes(network)
+        if nonpositive:
+            raise RuntimeError(
+                f"Solution has non-positive absolute pressure at "
+                f"{len(nonpositive)} node(s), e.g. node {nonpositive[0]} "
+                f"({network.nodes[nonpositive[0]].pressure:.4g} Pa)."
+            )
+        # With instantaneous mixing every node must hold the mix of its inflows.
+        # The tracker cannot order a state whose flow directions form a loop
+        # and then keeps an earlier order, so check the returned state itself.
+        if tracking_method == "simple_mixing" and getattr(problem, "run_composition_tracking", False):
+            mixing_error = max_mixing_residual(network)
+            result.mixing_residual_max = mixing_error
+            if mixing_error > MIXING_TOLERANCE:
+                raise RuntimeError(
+                    f"Returned compositions violate the mixing balance by {mixing_error:.2e} "
+                    "(mole fraction); the flow directions probably form a loop."
+                )
+        network.last_solve_result = result
 
         for i_connection, connection in network.connections.items():
             logger.debug("Pipeline index: %s", i_connection)
