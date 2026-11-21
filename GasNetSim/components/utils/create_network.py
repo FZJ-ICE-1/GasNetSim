@@ -138,6 +138,7 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
             efficiency = float(row["efficiency"]) if row["efficiency"] is not None else 0.85
             thermodynamic_process = row["thermodynamic_process"] if row["thermodynamic_process"] is not None else "isentropic"
             drive = row["drive"] if "drive" in row and row["drive"] is not None else "electric"
+            power_model = row.get("power_model") or "real_gas_exact"
             
             # Get inlet and outlet nodes
             inlet_node = network_nodes[inlet_index]
@@ -151,7 +152,8 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
                 compression_ratio=compression_ratio,
                 efficiency=efficiency,
                 thermodynamic_process=thermodynamic_process,
-                drive=drive
+                drive=drive,
+                power_model=power_model,
             )
             
             compressors[compressor_index] = compressor

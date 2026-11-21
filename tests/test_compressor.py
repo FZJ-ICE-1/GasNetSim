@@ -76,7 +76,7 @@ class TestCompressor(unittest.TestCase):
         self.assertEqual(compressor.efficiency, 0.85)  # Default
         self.assertEqual(compressor.drive, "electric")  # Default
         self.assertIsNone(compressor.flow_rate)
-        self.assertEqual(compressor.power_consumption, 0.0)
+        self.assertEqual(compressor.power_consumption_value, 0.0)
 
     def test_compressor_custom_parameters(self):
         """Test compressor initialization with custom parameters."""
@@ -122,7 +122,7 @@ class TestCompressor(unittest.TestCase):
 
         # Power should be positive for positive flow
         self.assertGreater(power, 0)
-        self.assertEqual(power, compressor.power_consumption)
+        self.assertEqual(power, compressor.power_consumption_value)
 
         # Test zero flow case
         compressor.flow_rate = 0.0
@@ -141,7 +141,7 @@ class TestCompressor(unittest.TestCase):
 
         power = compressor.calculate_power()
 
-        self.assertEqual(power, compressor.power_consumption)
+        self.assertEqual(power, compressor.power_consumption_value)
 
     def test_reverse_flow_raises(self):
         """A converged reverse flow through a fixed-ratio station is invalid."""
@@ -286,7 +286,7 @@ class TestCompressorNetworkIntegration(unittest.TestCase):
         # Power consumption should be positive
         power = compressor.calculate_power()
         self.assertGreater(power, 0)
-        self.assertEqual(power, compressor.power_consumption)
+        self.assertEqual(power, compressor.power_consumption_value)
 
         # Compression ratio should be maintained
         inlet_pressure = compressor.inlet.pressure
