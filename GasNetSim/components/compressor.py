@@ -52,7 +52,7 @@ class Compressor:
 
         self.mass_flow_rate = None
         self.flow_rate = None  # Standard volumetric flow rate [Sm3/s]
-        self.power_consumption = 0.0
+        self.power_consumption_value = 0.0
 
         self.standard_density = None
 
@@ -115,8 +115,8 @@ class Compressor:
         """
         self.validate_flow_direction()
         if self.flow_rate is None or self.flow_rate <= 0:
-            self.power_consumption = 0.0
-            return self.power_consumption
+            self.power_consumption_value = 0.0
+            return self.power_consumption_value
 
         self.refresh_gas_properties()
         self.mass_flow_rate = self.calc_gas_mass_flow()
@@ -124,30 +124,30 @@ class Compressor:
         mass_flow_rate = self.mass_flow_rate
         r = self.compression_ratio
 
-        # Approximate real-gas work using Z and kappa at inlet conditions.
-        if self.kappa is None or self.Z is None or self.R_specific is None:
-            raise GasPropertyError(
-                f"Compressor {self.compressor_index}: gas mixture supplied no "
-                f"isentropic exponent, compressibility or specific gas "
-                f"constant (kappa={self.kappa!r}, Z={self.Z!r}, "
-                f"R_specific={self.R_specific!r})."
-            )
-
         if self.thermodynamic_process == "isothermal":
             # Isothermal compression uses the logarithmic pressure-ratio form.
+            if self.Z is None or self.R_specific is None:
+                raise GasPropertyError(
+                    f"Compressor {self.compressor_index}: gas mixture supplied no "
+                    f"compressibility or specific gas constant "
+                    f"(Z={self.Z!r}, R_specific={self.R_specific!r})."
+                )
             specific_work = self.Z * self.R_specific * self.T1 * math.log(r)
         else:
-            k = self.kappa
-            specific_work = (
-                self.Z * self.R_specific * self.T1
-                * k / (k - 1) * (r ** ((k - 1) / k) - 1)
-            )
+            # Single-stage isentropic approximation used for the published
+            # West Africa hydrogen network results: c_p and n = c_p/c_v are
+            # evaluated with GERG-2008 at the inlet state.
+            specific_work = self.cp * self.T1 * (r ** ((self.n - 1) / self.n) - 1)
 
-        self.power_consumption = (
+        self.power_consumption_value = (
             mass_flow_rate * specific_work / self.efficiency / 1e6  # -> MW
         )
 
-        return self.power_consumption
+        return self.power_consumption_value
+
+    def power_consumption(self):
+        """Legacy method name for backward compatibility."""
+        return self.calculate_power()
 
     def calc_pipe_slope_correction(self):
         """Compressors don't have slope correction."""
