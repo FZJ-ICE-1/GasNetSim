@@ -52,7 +52,7 @@ def test_pipeline_outlet_temperature_calculation():
 
     Xs_EF[0] = Xs_EB[0] = Xs_TR[0] = 300
 
-    a = gamma - beta
+    a = -(gamma + beta)
     b = beta * 288.15
     for i in range(1, 151):
         Xs_EF[i] = Xs_EF[i - 1] + dx * (a * Xs_EF[i - 1] + b)
@@ -64,6 +64,31 @@ def test_pipeline_outlet_temperature_calculation():
     assert_almost_equal(T_outlet, Xs_EF[-1])
     assert_almost_equal(T_outlet, Xs_EB[-1])
     assert_almost_equal(T_outlet, Xs_TR[-1])
+
+
+def test_joule_thomson_term_increases_temperature_decay_rate():
+    beta = 2e-5
+    gamma = 1e-5
+    surrounding_temperature = 280.0
+    inlet_temperature = 300.0
+    length = 50_000.0
+
+    outlet_temperature = calculate_pipeline_outlet_temperature(
+        beta, gamma, surrounding_temperature, length, inlet_temperature
+    )
+
+    decay = np.exp(-(beta + gamma) * length)
+    expected = (
+        beta * surrounding_temperature / (beta + gamma) * (1 - decay)
+        + inlet_temperature * decay
+    )
+    assert_almost_equal(outlet_temperature, expected)
+    assert_almost_equal(
+        calculate_steady_state_outlet_temperature(
+            beta, gamma, surrounding_temperature
+        ),
+        beta * surrounding_temperature / (beta + gamma),
+    )
 
 
 if __name__ == "__main__":
@@ -102,3 +127,76 @@ if __name__ == "__main__":
     plt.ylabel("Temperature [K]")
     plt.title("Temperature profile alongside the pipeline")
     plt.show()
+
+
+# The Joule-Thomson coefficient, and with it gamma, is negative for gases that
+# warm on expansion (hydrogen at ambient temperature), so beta + gamma can be
+# zero or negative. Check the closed form against the ODE it solves,
+# dT/dx = -beta (T - Ts) - gamma T.
+
+import pytest
+from scipy.integrate import solve_ivp
+
+
+def _integrate_outlet_temperature(beta, gamma, Ts, L, T1):
+    solution = solve_ivp(
+        lambda x, T: -beta * (T - Ts) - gamma * T, (0.0, L), [T1], rtol=1e-11, atol=1e-11
+    )
+    return solution.y[0, -1]
+
+
+def _hydrogen_pipe_coefficients():
+    """beta and gamma of a hydrogen pipe at 300 K and 50 bar (mu_JT < 0)."""
+    hydrogen = calculate_gas_mixture(50 * bar, 300.0, {"hydrogen": 1.0})
+    mass_flow, diameter = 50.0, 0.5
+    beta = calculate_beta_coefficient(
+        ul=2.0, qm=mass_flow, cp=hydrogen.heat_capacity_constant_pressure, D=diameter
+    )
+    gamma = calculate_gamma_coefficient(
+        mu_jt=hydrogen.joule_thomson_coefficient,
+        Z=hydrogen.compressibility,
+        R_specific=hydrogen.R_specific,
+        f=0.01,
+        qm=mass_flow,
+        p_avg=50 * bar,
+        D=diameter,
+    )
+    return hydrogen, beta, gamma
+
+
+def test_hydrogen_has_negative_gamma_and_warms_by_joule_thomson():
+    hydrogen, beta, gamma = _hydrogen_pipe_coefficients()
+    assert hydrogen.joule_thomson_coefficient < 0
+    assert gamma < 0
+    Ts, L, T1 = 280.0, 100_000.0, 300.0
+    with_jt = calculate_pipeline_outlet_temperature(beta, gamma, Ts, L, T1)
+    without_jt = calculate_pipeline_outlet_temperature(beta, 0.0, Ts, L, T1)
+    assert with_jt > without_jt
+    assert with_jt == pytest.approx(_integrate_outlet_temperature(beta, gamma, Ts, L, T1), rel=1e-9)
+
+
+@pytest.mark.parametrize("decay_sign", [1, 0, -1])
+def test_outlet_temperature_matches_ode_for_any_sign_of_beta_plus_gamma(decay_sign):
+    _, beta, gamma = _hydrogen_pipe_coefficients()
+    # Same negative gamma, beta chosen so that beta + gamma > 0, = 0 or < 0.
+    beta = -gamma * (1 + 0.5 * decay_sign)
+    assert np.sign(beta + gamma) == decay_sign
+    Ts, L, T1 = 280.0, 100_000.0, 300.0
+    expected = _integrate_outlet_temperature(beta, gamma, Ts, L, T1)
+    assert calculate_pipeline_outlet_temperature(beta, gamma, Ts, L, T1) == pytest.approx(expected, rel=1e-9)
+
+
+def test_outlet_temperature_is_continuous_at_zero_decay():
+    beta, Ts, L, T1 = 2e-5, 280.0, 50_000.0, 300.0
+    limit = T1 + beta * Ts * L  # beta + gamma = 0: dT/dx = beta Ts
+    assert calculate_pipeline_outlet_temperature(beta, -beta, Ts, L, T1) == pytest.approx(limit, rel=1e-15)
+    for offset in (1e-18, -1e-18, 1e-13, -1e-13):
+        near = calculate_pipeline_outlet_temperature(beta, -beta + offset, Ts, L, T1)
+        assert near == pytest.approx(limit, rel=1e-6)
+
+
+def test_steady_state_requires_positive_decay():
+    assert calculate_steady_state_outlet_temperature(2e-5, 1e-5, 280.0) == pytest.approx(2e-5 * 280.0 / 3e-5)
+    for gamma in (-2e-5, -3e-5):
+        with pytest.raises(ValueError):
+            calculate_steady_state_outlet_temperature(2e-5, gamma, 280.0)

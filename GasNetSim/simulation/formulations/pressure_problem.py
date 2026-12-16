@@ -3,6 +3,7 @@ import logging
 
 from .base_problem import Problem
 from .composition_tracker import CompositionTracker
+from GasNetSim.components.gas_mixture.gas_mixture import sync_composition_from_eos
 from GasNetSim.components.utils.cuda_support import list_to_array
 
 logger = logging.getLogger(__name__)
@@ -167,7 +168,7 @@ class PressureProblem(Problem):
         # Finalise gas composition (promote tmp → permanent)
         for node in network.nodes.values():
             node.gas_mixture.eos_composition = node.gas_mixture.eos_composition_tmp
-            node.gas_mixture.convert_eos_composition_to_dictionary()
+            sync_composition_from_eos(node.gas_mixture)
 
         network.update_connection_flow_rate()
 

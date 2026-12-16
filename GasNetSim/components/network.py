@@ -18,7 +18,12 @@ from scipy.sparse import coo_matrix, csc_matrix, csr_matrix
 from collections import OrderedDict
 
 # from .utils.gas_mixture.heating_value import *
-from .gas_mixture.gas_mixture import calculate_gas_mixture
+from .gas_mixture.gas_mixture import (
+    calculate_gas_mixture,
+    reference_temperatures,
+    sync_composition_from_eos,
+    update_gas_mixture,
+)
 from .utils.utils import *
 from .node import *
 from .pipeline import *
@@ -495,10 +500,10 @@ class Network:
                     node.gas_mixture.eos_composition.copy()
                 )
             node.gas_mixture.eos_composition = node.gas_mixture.eos_composition_tmp.copy()
-            node.gas_mixture.convert_eos_composition_to_dictionary()
+            sync_composition_from_eos(node.gas_mixture)
             node.gas_mixture.pressure = node.pressure
             node.gas_mixture.temperature = node.temperature
-            node.gas_mixture.update_gas_mixture()
+            update_gas_mixture(node.gas_mixture)
 
         if self.pipelines is not None:
             self.update_pipeline_parameters()
@@ -520,7 +525,7 @@ class Network:
         for node in self.nodes.values():
             node.gas_mixture.pressure = node.pressure
             node.gas_mixture.temperature = node.temperature
-            node.gas_mixture.update_gas_mixture()
+            update_gas_mixture(node.gas_mixture)
 
             if node.flow_type == "volumetric":
                 if node.volumetric_flow is not None:
@@ -567,7 +572,7 @@ class Network:
 
             node.gas_mixture.eos_composition = relaxed.copy()
             node.gas_mixture.eos_composition_tmp = relaxed.copy()
-            node.gas_mixture.convert_eos_composition_to_dictionary()
+            sync_composition_from_eos(node.gas_mixture)
 
             max_delta = max(max_delta, float(np.max(np.abs(relaxed - previous))))
 
@@ -770,6 +775,7 @@ class Network:
                 composition=gas_mixture.eos_composition,
                 method=gas_mixture.method,
                 viscosity_method=gas_mixture.viscosity_method,
+                **reference_temperatures(gas_mixture),
             )
             # self.nodes[node_id].update_gas_mixture()
 
