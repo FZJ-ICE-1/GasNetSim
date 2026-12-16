@@ -132,3 +132,67 @@ def test_network_step_admits_the_distance_travelled():
         # The methane ahead of the front is still what the pipe delivers.
         np.testing.assert_allclose(pipe.outflow_composition, methane)
     np.testing.assert_allclose(pipe.composition_history[0], hydrogen, atol=1e-12)
+
+
+@pytest.mark.parametrize("coupling_strategy", ["direct", "staggered"])
+@pytest.mark.parametrize("composition_initialization", [False, True])
+def test_one_step_moves_the_gas_once(coupling_strategy, composition_initialization):
+    # However many Newton or outer coupling iterations a step takes, the
+    # batches advance from the start-of-step state exactly once.
+    network, pipe = _hydrogen_into_methane_pipe()
+    network.run_composition_initialization = composition_initialization
+    network.simulation(tol=1e-6, tracking_method="batch_tracking", time_step=600,
+                       coupling_strategy=coupling_strategy)
+    assert pipe.batch_location_history[0] == pytest.approx(600 * pipe.flow_velocity, rel=1e-5)
+
+
+@pytest.mark.parametrize("hydrogen_pipe_first", [True, False])
+def test_new_pipe_is_filled_with_the_gas_before_the_step(hydrogen_pipe_first):
+    # Two pipes without a batch state feed one node. The hydrogen pipe is
+    # flushed within the step; the slow pipe must still discharge the gas
+    # the node held before the step, whichever pipe is processed first.
+    from GasNetSim import Network, Node, Pipeline
+    from GasNetSim.components.gas_mixture.typical_mixture_composition import (
+        HYDROGEN,
+        NATURAL_GAS_gri30,
+    )
+    from GasNetSim.simulation.formulations.composition_tracker import (
+        CompositionTracker,
+        snapshot_batch_state,
+    )
+
+    fast_id, slow_id = (1, 2) if hydrogen_pipe_first else (2, 1)
+    fast = Node(node_index=fast_id, pressure_pa=7e6, node_type="reference", gas_composition=HYDROGEN)
+    slow = Node(node_index=slow_id, pressure_pa=7e6, node_type="reference", gas_composition=NATURAL_GAS_gri30)
+    load = Node(node_index=3, volumetric_flow=2.0, gas_composition=NATURAL_GAS_gri30)
+    fast_pipe = Pipeline(pipeline_index=fast_id, inlet=fast, outlet=load, diameter=0.5, length=100)
+    slow_pipe = Pipeline(pipeline_index=slow_id, inlet=slow, outlet=load, diameter=0.5, length=100)
+    network = Network(nodes={fast_id: fast, slow_id: slow, 3: load},
+                      pipelines={fast_id: fast_pipe, slow_id: slow_pipe})
+    fast_pipe.flow_rate = slow_pipe.flow_rate = 1.0
+    fast_pipe.flow_velocity, slow_pipe.flow_velocity = 120.0, 10.0
+    before = load.gas_mixture.eos_composition.copy()
+    CompositionTracker(network=network, tracking_method="batch_tracking", time_step=1,
+                       cached_batch_information=snapshot_batch_state(network.pipelines)).update()
+    np.testing.assert_allclose(slow_pipe.outflow_composition, before)
+    np.testing.assert_allclose(fast_pipe.outflow_composition, fast.gas_mixture.eos_composition)
+
+
+def test_random_displacements_match_a_cell_model():
+    # Exact reference for integer displacements: each cell is 1 m of a 100 m
+    # pipe and holds the step in which its gas entered.
+    rng = np.random.default_rng(42)
+    out, heads, comps, direction = 0, [], [], None
+    cells = [0] * 100
+    for t in range(1, 1001):
+        v = int(rng.integers(-130, 131))
+        heads, comps, out = batch_tracking(1, v, 100, t, out, heads, comps, previous_direction=direction)
+        if v > 0:
+            cells = ([t] * v + cells)[:100]
+        elif v < 0:
+            cells = (cells + [t] * -v)[-100:]
+        if v != 0:
+            direction = int(np.sign(v))
+        cuts = [0] + sorted(int(x) for x in heads) + [100]
+        layers = [out] + list(reversed(comps)) if direction == -1 else list(reversed(comps)) + [out]
+        assert cells == [x for a, b, x in zip(cuts, cuts[1:], layers) for _ in range(b - a)]

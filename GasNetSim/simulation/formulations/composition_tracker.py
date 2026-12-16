@@ -106,6 +106,13 @@ class CompositionTracker:
         # (no incoming flow) keep their own composition.
         for node in network.nodes.values():
             node.gas_mixture.eos_composition_tmp = node.gas_mixture.eos_composition.copy()
+        # Node compositions before this pass, for filling pipes that have no
+        # batch state yet: eos_composition_tmp changes during the pass as
+        # pipes discharge into their nodes.
+        self._start_compositions = {
+            node_id: node.gas_mixture.eos_composition_tmp.copy()
+            for node_id, node in network.nodes.items()
+        }
 
         # Restore batch history snapshot before each pass so the batch state
         # isn't advanced multiple times within one Newton iteration.
@@ -389,9 +396,10 @@ class CompositionTracker:
 
             # The gas ahead of the front-most batch is the pipe's own, kept in
             # outflow_composition. A pipe without a batch state yet is taken
-            # to be filled with the gas of its discharge-end node.
+            # to be filled with the gas its discharge-end node held before
+            # this pass (not as other pipes have since changed it).
             if connection.outflow_composition is None:
-                gas_ahead = network.nodes[downstream_id].gas_mixture.eos_composition_tmp
+                gas_ahead = self._start_compositions[downstream_id]
                 previous_direction = None
             else:
                 gas_ahead = connection.outflow_composition
