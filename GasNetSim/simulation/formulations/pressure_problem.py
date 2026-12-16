@@ -2,7 +2,7 @@ import numpy as np
 import logging
 
 from .base_problem import Problem
-from .composition_tracker import CompositionTracker
+from .composition_tracker import CompositionTracker, snapshot_batch_state
 from GasNetSim.simulation.convergence import nodal_balance_residual
 from GasNetSim.components.utils.cuda_support import list_to_array
 
@@ -97,21 +97,7 @@ class PressureProblem(Problem):
         # Batch tracking snapshot — taken once so CompositionTracker can
         # restore pipeline history before each Newton iteration.
         if tracking_method == "batch_tracking" and network.pipelines is not None:
-            cached_batch_information = {
-                i: (
-                    p.batch_location_history.copy(),
-                    p.composition_history.copy(),
-                    None if p.outflow_composition is None
-                    else np.array(p.outflow_composition, copy=True),
-                    {
-                        node_id: np.array(composition, copy=True)
-                        for node_id, composition in getattr(
-                            p, "_boundary_outflow_compositions", {}
-                        ).items()
-                    },
-                )
-                for i, p in network.pipelines.items()
-            }
+            cached_batch_information = snapshot_batch_state(network.pipelines)
         else:
             cached_batch_information = {}
 

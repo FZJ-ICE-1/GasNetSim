@@ -100,6 +100,31 @@ def check_batch_and_composition_lengths(batch_location_history, composition_hist
         )
 
 
+def reorient_batches(composition_history, gas_ahead, from_direction, to_direction):
+    """
+    Re-express a pipe's batch state for the other flow direction.
+
+    The batch head locations are the boundaries between batches and do not
+    change. What changes is which side of a head its composition lies on.
+    In forward storage, each batch lies upstream of its head (towards x = 0),
+    and the gas downstream of the front-most head is ``gas_ahead``. In reverse
+    storage, each batch lies towards x = length, and ``gas_ahead`` is the gas
+    between x = 0 and the last head. Heads are in descending order in both.
+
+    :param composition_history: Batch compositions in ``from_direction`` storage.
+    :param gas_ahead: Gas ahead of the front-most head in ``from_direction`` storage.
+    :param from_direction: +1 or -1, the direction the state was stored in.
+    :param to_direction: +1 or -1, the direction to express the state in.
+    :return: (composition_history, gas_ahead) in ``to_direction`` storage.
+    """
+    compositions = list(composition_history)
+    if from_direction == to_direction or not compositions:
+        return compositions, gas_ahead
+    if from_direction == 1:  # forward -> reverse
+        return [gas_ahead] + compositions[:-1], compositions[-1]
+    return compositions[1:] + [gas_ahead], compositions[0]  # reverse -> forward
+
+
 def batch_tracking(
         time_step,
         velocity,
@@ -108,17 +133,35 @@ def batch_tracking(
         outflow_composition,
         batch_location_history,
         composition_history,
+        previous_direction=None,
 ):
     """
-    Batch tracking algorithm using lists for dynamic operations and NumPy arrays for calculations.
+    Advance the batches in a pipe by one time step.
+
+    The pipe's content is a sequence of batches separated by heads at
+    ``batch_location_history`` (descending order). With forward flow, a
+    batch extends upstream from its head; the gas downstream of the
+    front-most head, up to the discharge end, is ``outflow_composition``:
+    the gas that last crossed the front, still in the pipe. Reverse flow is
+    the mirror image (see ``reorient_batches``).
+
+    During the step, all gas moves by ``|velocity| * time_step``, and gas of
+    ``inflow_composition`` fills that length behind it at the inlet end.
+    Batches whose head passes the discharge end leave the pipe.
 
     :param time_step: Time step for the simulation [s].
     :param velocity: Gas flow velocity [m/s], positive for forward, negative for reverse.
     :param length: Pipeline length [m].
-    :param inflow_composition: 21-element numpy array for inflow gas composition.
-    :param outflow_composition: 21-element numpy array for outflow gas composition.
-    :param batch_location_history: List of batch locations.
-    :param composition_history: List of batch compositions.
+    :param inflow_composition: Composition of the gas entering during the step.
+    :param outflow_composition: Gas ahead of the front-most head (see above),
+        as stored for ``previous_direction``.
+    :param batch_location_history: Batch head locations [m], descending.
+    :param composition_history: Batch compositions, in the same order.
+    :param previous_direction: +1 or -1, the flow direction the state was
+        stored in. None means the current direction.
+    :return: (batch_location_history, composition_history, outflow_composition)
+        at the end of the step, stored for the current direction. The returned
+        outflow composition is the gas at the discharge end.
     """
     check_batch_and_composition_lengths(batch_location_history, composition_history)
 
@@ -130,60 +173,34 @@ def batch_tracking(
             outflow_composition
         )
 
-    # Convert to NumPy arrays for vectorized calculations
-    batch_location_history = np.array(batch_location_history, dtype=float)
-
-    # Determine flow direction and absolute velocity
     flow_direction = 1 if velocity >= 0 else -1
-    abs_velocity = abs(velocity)
+    distance = abs(velocity) * time_step
 
-    # Update batch locations
-    batch_location_history += flow_direction * abs_velocity * time_step
-
-    # Convert back to list for dynamic operations
-    batch_location_history = batch_location_history.tolist()
-    composition_history = [row for row in composition_history]
-
-    # new_batch_locations = []
-    # new_compositions = []
-    #
-    # for loc, comp in zip(batch_location_history, composition_history):
-    #     if 0 <= loc <= length:
-    #         new_batch_locations.append(loc)
-    #         new_compositions.append(comp)
-    #     elif loc > length and flow_direction == 1:
-    #         outlet_composition = comp
-    #     elif loc < 0 and flow_direction == -1:
-    #         inlet_composition = comp
-    #
-    # batch_location_history = new_batch_locations
-    # composition_history = new_compositions
-
-    # Handle new batch based on flow direction
-    if flow_direction == 1:  # Forward flow
-        batch_location_history.append(0)
-        composition_history.append(inflow_composition)
-    else:  # Reverse flow
-        batch_location_history.insert(0, length)
-        composition_history.insert(0, inflow_composition)
-
-    # Clean boundary batches
-    (
-        batch_location_history,
+    composition_history, outflow_composition = reorient_batches(
         composition_history,
-        outflow_composition
-    ) = clean_boundary_batches(
         outflow_composition,
-        batch_location_history,
+        flow_direction if previous_direction is None else previous_direction,
+        flow_direction,
+    )
+    locations = [float(x) for x in batch_location_history]
+
+    # The gas admitted during the step occupies the first `distance` metres
+    # behind the inlet end; everything already in the pipe moves by the same
+    # distance.
+    if flow_direction == 1:  # Forward flow
+        locations = [x + distance for x in locations] + [distance]
+        composition_history = composition_history + [inflow_composition]
+    else:  # Reverse flow
+        locations = [length - distance] + [x - distance for x in locations]
+        composition_history = [inflow_composition] + composition_history
+
+    # Batches whose head has passed the discharge end leave the pipe.
+    return clean_boundary_batches(
+        outflow_composition,
+        locations,
         composition_history,
         length,
         flow_direction,
-    )
-
-    return (
-        batch_location_history,
-        composition_history,
-        outflow_composition
     )
 
 

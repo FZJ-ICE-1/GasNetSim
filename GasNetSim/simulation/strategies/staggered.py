@@ -10,6 +10,7 @@ from GasNetSim.simulation.convergence import (
 
 from .base_strategy import Strategy
 from .direct import DirectStrategy
+from ..formulations.composition_tracker import snapshot_batch_state
 
 logger = logging.getLogger(__name__)
 
@@ -126,21 +127,7 @@ class StaggeredStrategy(Strategy):
         # advances the batches from this state, so that one time step moves
         # the gas once however many outer iterations are needed.
         if tracking_method == "batch_tracking" and network.pipelines:
-            cached_batch_information = {
-                i: (
-                    p.batch_location_history.copy(),
-                    p.composition_history.copy(),
-                    None if p.outflow_composition is None
-                    else np.array(p.outflow_composition, copy=True),
-                    {
-                        node_id: np.array(composition, copy=True)
-                        for node_id, composition in getattr(
-                            p, "_boundary_outflow_compositions", {}
-                        ).items()
-                    },
-                )
-                for i, p in network.pipelines.items()
-            }
+            cached_batch_information = snapshot_batch_state(network.pipelines)
         else:
             cached_batch_information = {}
 

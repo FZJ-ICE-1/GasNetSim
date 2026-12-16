@@ -46,7 +46,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The pipe outlet temperature follows dT/dx = -beta (T - Ts) - gamma T, with gamma of the sign of the Joule-Thomson coefficient; it used beta - gamma, which reversed the Joule-Thomson effect. For gases that warm on expansion (hydrogen at ambient temperature) beta + gamma can be zero or negative; the outlet temperature is now continuous there, and the steady-state temperature raises `ValueError` where none exists.
 - Restore simulations after the `GasMixture` restructuring: `Network` and `PressureProblem` called the removed `convert_eos_composition_to_dictionary()` / `update_gas_mixture()` methods (module functions `sync_composition_from_eos()` and `update_gas_mixture()` instead).
 
+- Batch tracking admitted the gas entering a pipe during a time step with zero
+  length, so each pipe delayed a change in composition by one time step. The
+  admitted gas now fills the distance it travels in the step.
+- Batch tracking took the gas ahead of a pipe's front-most batch from the
+  downstream node's current composition, a mix of everything arriving there.
+  Pipes now keep their own (`outflow_composition`), and the batch state of the
+  start of a time step, including it, is restored before every evaluation.
+- A flow reversal read a pipe's batch state as if it had been stored for the
+  new direction. The state is now re-expressed for the new direction
+  (`batch_tracking(..., previous_direction=)`, `Pipeline.batch_direction`).
+- The staggered coupling strategy took the batch snapshot inside its outer
+  loop, so the batches advanced once per outer iteration instead of once per
+  time step. The snapshot is now taken once per time step.
+- A pipe without a batch state was filled with its discharge-end node's gas as
+  other pipes, or earlier solver evaluations of the same step, had already
+  changed it, so the result depended on the order of processing and on the
+  coupling strategy. It is now filled with the gas its end nodes held at the
+  start of the time step (captured in the batch snapshot).
+- With `batch_outflow="time_averaged"`, the gas delivered during a step after
+  a flow reversal is computed from the batch state re-expressed for the new
+  direction, so it is the gas at the physical discharge end. The per-end
+  boundary compositions (`Pipeline._boundary_outflow_compositions`) are
+  replaced by the stored gas ahead of the front and `Pipeline.batch_direction`.
+- Known limitation: in a chain of pipes, the gas a pipe discharges by the end
+  of a step is admitted to the next pipe as if it had entered over the whole
+  step. A composition change can therefore cross several pipes that are short
+  compared with the distance travelled per step too early (previously, each
+  pipe delayed it by one step). For eight 100 m pipes and 150 m per step, a
+  one-step hydrogen pulse reaches the end in step 0 instead of step 5. With
+  `batch_outflow="time_averaged"` the centre of such a pulse arrives on time,
+  but it is spread over about one more step per pipe, which moves threshold
+  crossings earlier and lowers peaks (same example: first step above 1 % H2
+  is 2 instead of 5, peak 27 % instead of 67 %).
+
 ### Upgrading
+- Batch-tracking results change (arrival times, threshold crossings, retained inventory). Code calling `batch_tracking()` directly must keep the returned gas ahead of the front and pass the last nonzero storage direction as `previous_direction`; snapshots of the batch state are made with `snapshot_batch_state()`.
 - Results of earlier versions are not reproduced by any option: standard conditions, compressibility, Reynolds number, viscosity, composition tracking, the zero-flow smoothing, `R_specific` and the pipe outlet temperature changed (see *Fixed*).
 - `network.nodes` (and the component dictionaries) are in ascending ID order, whatever order they were given in.
 - Result columns are labelled with IDs (`node_<ID>`, `pipeline_<ID>`); networks with IDs 1..n keep their labels. Use `results["node_ids"]` / `results["pipeline_ids"]` to map array columns to components.
@@ -63,7 +98,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ok = np.asarray(results["converged"])                  # False for failed steps (NaN rows)
   ```
 - With `chunk`, load the part files listed in `results["files"]` (for example with `np.load` for `"npz"`).
-
 
 ## v0.2.2
 

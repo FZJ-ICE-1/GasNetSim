@@ -300,33 +300,19 @@ def test_outflow_composition_is_restored_between_newton_iterates(y_network):
     )
 
     # cache built exactly as PressureProblem builds it
-    cache = {
-        i: (
-            pipe.batch_location_history.copy(),
-            pipe.composition_history.copy(),
-            None if pipe.outflow_composition is None
-            else np.array(pipe.outflow_composition, copy=True),
-            {
-                node_id: np.array(composition, copy=True)
-                for node_id, composition in pipe._boundary_outflow_compositions.items()
-            },
-        )
-        for i, pipe in network.pipelines.items()
-    }
-    assert len(cache[1]) == 4, "cache does not carry the complete batch state"
-    baseline = np.array(cache[1][2], copy=True)
-    boundary_baseline = {
-        node_id: np.array(composition, copy=True)
-        for node_id, composition in cache[1][3].items()
-    }
+    from GasNetSim.simulation.formulations.composition_tracker import snapshot_batch_state
 
-    # A discarded candidate iterate changes the outflow. Freeze displacement
-    # for the restoring pass so no real batch crossing can obscure the check.
+    cache = snapshot_batch_state(network.pipelines)
+    assert len(cache[1]) == 5, "cache does not carry the complete batch state"
+    baseline = np.array(cache[1][2], copy=True)
+    baseline_direction = cache[1][3]
+    assert baseline_direction in (1, -1)
+
+    # A discarded candidate iterate changes the outflow and reverses the
+    # stored direction. Freeze displacement for the restoring pass so no real
+    # batch crossing can obscure the check.
     network.pipelines[1].outflow_composition = np.ones_like(baseline)
-    network.pipelines[1]._boundary_outflow_compositions = {
-        node_id: np.ones_like(composition)
-        for node_id, composition in boundary_baseline.items()
-    }
+    network.pipelines[1].batch_direction = -baseline_direction
     for pipe in network.pipelines.values():
         pipe.flow_velocity = 0.0
 
@@ -341,11 +327,9 @@ def test_outflow_composition_is_restored_between_newton_iterates(y_network):
         "outflow from a discarded Newton iterate survived the rollback: "
         f"H2 {restored[H2_INDEX]:.4f} against {baseline[H2_INDEX]:.4f}"
     )
-    for node_id, expected in boundary_baseline.items():
-        actual = network.pipelines[1]._boundary_outflow_compositions[node_id]
-        assert np.allclose(actual, expected), (
-            f"boundary state at node {node_id} survived a discarded iterate"
-        )
+    assert network.pipelines[1].batch_direction == baseline_direction, (
+        "storage direction from a discarded iterate survived the rollback"
+    )
 
 
 @pytest.fixture

@@ -4,7 +4,11 @@ import networkx as nx
 import numpy as np
 
 from GasNetSim.components.pipeline import Pipeline
-from GasNetSim.components.utils.utils import averaged_batch_outflow, batch_tracking
+from GasNetSim.components.utils.utils import (
+    averaged_batch_outflow,
+    batch_tracking,
+    reorient_batches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +17,33 @@ class FlowCycleError(ValueError):
     """Flow directions form a cycle, so no topological order exists."""
 
 _N_SPECIES = 21  # number of EOS composition entries
+
+
+def snapshot_batch_state(pipelines) -> dict:
+    """
+    Copy each pipeline's batch state: head locations, batch compositions, the
+    gas ahead of the front-most head (outflow_composition) and the flow
+    direction the state is stored in. For new pipes, capture both possible
+    discharge-end compositions before any solver pass can change them.
+    CompositionTracker restores the state before every evaluation, so each
+    evaluation advances the state of the start of the time step. Direct and
+    staggered coupling take it once per time step.
+    """
+    if not pipelines:
+        return {}
+    return {
+        i: (
+            list(p.batch_location_history),
+            list(p.composition_history),
+            None if p.outflow_composition is None else np.array(p.outflow_composition, copy=True),
+            getattr(p, "batch_direction", None),
+            {
+                node.index: node.gas_mixture.eos_composition.copy()
+                for node in (p.inlet, p.outlet)
+            } if p.outflow_composition is None else None,
+        )
+        for i, p in pipelines.items()
+    }
 
 
 class CompositionTracker:
@@ -62,7 +93,10 @@ class CompositionTracker:
         # node.gas_mixture.eos_composition with tracked compositions between
         # updates (so that the hydraulics see them), while every update() must
         # start again from this state: source nodes keep it, no_mixing pipes
-        # discharge it, and batch tracking seeds pipe boundaries from it.
+        # and no_mixing pipes discharge it.
+        # Start-of-step gas of the end nodes of pipes without a batch state,
+        # restored from the batch snapshot in update().
+        self._initial_fill_compositions: dict = {}
         self._start_compositions: dict | None = (
             None if start_compositions is None
             else {k: np.array(v, copy=True) for k, v in start_compositions.items()}
@@ -103,48 +137,25 @@ class CompositionTracker:
         for node_id, node in network.nodes.items():
             node.gas_mixture.eos_composition_tmp = self._start_compositions[node_id].copy()
 
-        # Restore the batch state so it is not advanced more than once per
-        # Newton iteration.  outflow_composition is part of that state: a
-        # candidate iterate may push a batch across the outlet and set it, and
-        # a later iterate that does not must not inherit the earlier value.
+        # Restore the start-of-step batch state so it is not advanced more
+        # than once per time step. outflow_composition (the gas ahead of the
+        # front-most batch) and the direction the state is stored in are part
+        # of it: a candidate iterate may push a batch across the outlet or
+        # reverse the flow, and a later iterate must not inherit that.
         if self.tracking_method == "batch_tracking" and network.pipelines is not None:
+            self._initial_fill_compositions = {}
             for i, pipeline in network.pipelines.items():
-                cached = self.cached_batch_information[i]
-                pipeline.batch_location_history = cached[0][:]
-                pipeline.composition_history = cached[1][:]
-                if len(cached) > 2:
-                    pipeline.outflow_composition = (
-                        None if cached[2] is None else np.array(cached[2], copy=True)
-                    )
-                if len(cached) > 3:
-                    pipeline._boundary_outflow_compositions = {
-                        node_id: np.array(composition, copy=True)
-                        for node_id, composition in cached[3].items()
-                    }
-
-            # Select the retained composition at the physical discharge end.
-            # Each pipe stores both boundary values, because forward and reverse
-            # flow discharge from different ends.
-            for pipeline in network.pipelines.values():
-                discharge_id = (
-                    pipeline.outlet_index
-                    if self._flow_sign(pipeline) >= 0
-                    else pipeline.inlet_index
+                locations, compositions, gas_ahead, direction, initial = (
+                    self.cached_batch_information[i]
                 )
-                boundaries = getattr(
-                    pipeline, "_boundary_outflow_compositions", None
+                if initial is not None:
+                    self._initial_fill_compositions.update(initial)
+                pipeline.batch_location_history = locations[:]
+                pipeline.composition_history = compositions[:]
+                pipeline.outflow_composition = (
+                    None if gas_ahead is None else np.array(gas_ahead, copy=True)
                 )
-                if boundaries is None:
-                    boundaries = {}
-                    pipeline._boundary_outflow_compositions = boundaries
-                for node_id in (pipeline.inlet_index, pipeline.outlet_index):
-                    if node_id not in boundaries:
-                        boundaries[node_id] = np.array(
-                            self._start_compositions[node_id], copy=True
-                        )
-                pipeline.outflow_composition = np.array(
-                    boundaries[discharge_id], copy=True
-                )
+                pipeline.batch_direction = direction
 
         edge_order = self._get_edge_order()
 
@@ -453,16 +464,31 @@ class CompositionTracker:
                 upstream_id = connection.outlet_index
                 downstream_id = connection.inlet_index
             inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-            # batch_tracking() returns this value unchanged when no batch
-            # reaches the outlet within the time step, so it must describe the
-            # gas currently at the discharge end.  It is seeded and restored in
-            # update().  Two things it must NOT be: the downstream node's
-            # composition (that already contains anything injected there, so an
-            # electrolyzer feeding the node reappears as this pipe's own
-            # discharge), or composition_history[0] (the batch list starts
-            # empty, so its oldest entry is the newest gas admitted at the
-            # inlet, not gas that has reached the outlet).
-            outflow_comp = np.asarray(connection.outflow_composition, dtype=float)
+            direction = 1 if velocity >= 0 else -1
+
+            # The gas ahead of the front-most batch is the pipe's own, kept in
+            # outflow_composition. It must not be the downstream node's
+            # composition (that already contains anything injected there, so
+            # an electrolyzer feeding the node would reappear as this pipe's
+            # discharge). A pipe without a batch state yet is taken to be
+            # filled with the gas its discharge-end node held at the start of
+            # the time step (snapshot_batch_state).
+            if connection.outflow_composition is None:
+                gas_ahead = self._initial_fill_compositions[downstream_id]
+                stored_direction = None
+            else:
+                gas_ahead = connection.outflow_composition
+                stored_direction = getattr(connection, "batch_direction", None)
+            # Express the stored state for the current direction before
+            # anything reads it, so that the time-averaged outflow sees the
+            # gas at the physical discharge end after a reversal.
+            if velocity and stored_direction is not None and stored_direction != direction:
+                compositions, gas_ahead = reorient_batches(
+                    connection.composition_history, gas_ahead, stored_direction, direction
+                )
+                connection.composition_history = compositions
+            gas_ahead = np.asarray(gas_ahead, dtype=float)
+
             # Gas delivered to the downstream node in this step (from the
             # start-of-step state); see Network.simulation(batch_outflow=...).
             if getattr(network, "batch_outflow", "end_of_step") == "time_averaged":
@@ -471,7 +497,7 @@ class CompositionTracker:
                     velocity,
                     connection.length,
                     inflow_comp,
-                    outflow_comp,
+                    gas_ahead,
                     connection.batch_location_history,
                     connection.composition_history,
                 )
@@ -487,14 +513,13 @@ class CompositionTracker:
                 velocity,
                 connection.length,
                 inflow_comp,
-                outflow_comp,
+                gas_ahead,
                 connection.batch_location_history,
                 connection.composition_history,
             )
             connection.outflow_composition = outflow_comp
-            connection._boundary_outflow_compositions[downstream_id] = np.array(
-                outflow_comp, copy=True
-            )
+            if velocity:
+                connection.batch_direction = direction
             if delivered_comp is None:
                 delivered_comp = outflow_comp
 
