@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 import pandas as pd
 
 import GasNetSim as gns
@@ -111,3 +112,67 @@ def test_type_error_stops_the_run(monkeypatch):
             network, _three_steps(network), profile_type="volumetric", tolerance=1e-6,
             tracking_method="no_mixing", save_to_file=False, log_errors=False,
         )
+
+
+def test_invalid_simulation_option_is_raised_before_the_run(monkeypatch):
+    # A configuration error, not a failed time step: no step is solved.
+    import GasNetSim.simulation.timeseries as ts
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("solved despite an invalid configuration")
+
+    monkeypatch.setattr(ts, "run_snapshot", must_not_run)
+    network = gns.create_network_from_folder(IRISH13)
+    profiles = _three_steps(network)
+    for options, error, match in (
+        ({"formulation": "typo"}, ValueError, "Unknown formulation"),
+        ({"tracking_method": "typo"}, ValueError, "Unknown tracking method"),
+        ({"coupling_strategy": "typo"}, ValueError, "Unknown coupling_strategy"),
+        ({"batch_outflow": "typo"}, ValueError, "Unknown batch_outflow"),
+        ({"coupling_strategy": "staggered", "formulation": "pressure_flow"}, ValueError,
+         "staggered strategy supports only"),
+        ({"formulaton": "pressure"}, TypeError, "Invalid simulation option"),
+        ({"profile_type": "typo"}, ValueError, "Unknown profile type"),
+    ):
+        kwargs = {"profile_type": "volumetric", "tracking_method": "no_mixing", **options}
+        with pytest.raises(error, match=match):
+            run_time_series(network, profiles, save_to_file=False, log_errors=False, **kwargs)
+
+
+def test_output_error_propagates_and_is_not_a_failed_step(monkeypatch, tmp_path):
+    # Writing a chunk fails: the run stops with that error instead of
+    # recording the step as failed and writing it a second time.
+    import GasNetSim.simulation.results as results_module
+    real = results_module.write_results
+    calls = {"n": 0}
+
+    def failing_write(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("disk full")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(results_module, "write_results", failing_write)
+    network = gns.create_network_from_folder(IRISH13)
+    with pytest.raises(ValueError, match="disk full"):
+        run_time_series(
+            network, _three_steps(network).iloc[:2], profile_type="volumetric",
+            tracking_method="no_mixing", log_errors=False, results_to_save=["nodal_pressure"],
+            save_to_file=True, output_format="npz", chunk=1,
+            output_filename=str(tmp_path / "run"),
+        )
+
+
+def test_chunked_output_has_one_row_per_time_step(tmp_path):
+    network = gns.create_network_from_folder(IRISH13)
+    profiles = _three_steps(network)
+    results = run_time_series(
+        network, profiles, profile_type="volumetric", tracking_method="no_mixing",
+        log_errors=False, results_to_save=["nodal_pressure"], save_to_file=True,
+        output_format="npz", chunk=2, output_filename=str(tmp_path / "run"),
+    )
+    assert results["converged"] == [True, True, True]
+    steps = np.concatenate([np.load(f)["time_steps"] for f in results["files"]])
+    np.testing.assert_array_equal(steps, profiles.index.astype(str))  # npz keeps them as text
+    rows = sum(np.load(f)["nodal_pressure"].shape[0] for f in results["files"])
+    assert rows == len(profiles)

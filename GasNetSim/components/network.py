@@ -46,6 +46,52 @@ logger = logging.getLogger(__name__)
 
 # Rules for the gas a pipe delivers per batch-tracking step (Network.simulation).
 BATCH_OUTFLOW_RULES = ("end_of_step", "time_averaged")
+# Option values Network.simulation accepts (check_simulation_options).
+TRACKING_METHODS = ("simple_mixing", "no_mixing", "batch_tracking")
+FORMULATIONS = ("pressure", "pressure_flow")
+COUPLING_STRATEGIES = ("direct", "staggered", "outer_picard")
+
+
+def check_simulation_options(
+    tracking_method="simple_mixing",
+    coupling_strategy="direct",
+    formulation=None,
+    batch_outflow=None,
+    problem=None,
+):
+    """Raise ValueError for an option value Network.simulation does not accept.
+
+    Network.simulation calls it before solving; callers such as
+    run_time_series call it before their time loop, so that a configuration
+    error is reported as such and not as a failed time step.
+    """
+    if batch_outflow is not None and batch_outflow not in BATCH_OUTFLOW_RULES:
+        raise ValueError(
+            f"Unknown batch_outflow {batch_outflow!r}; choose from {BATCH_OUTFLOW_RULES}."
+        )
+    if coupling_strategy not in COUPLING_STRATEGIES:
+        raise ValueError(
+            f"Unknown coupling_strategy: {coupling_strategy!r}. "
+            "Available: ['direct', 'staggered']"
+        )
+    if formulation is not None and formulation not in FORMULATIONS:
+        raise ValueError(
+            f"Unknown formulation {formulation!r}; choose from {sorted(FORMULATIONS)}."
+        )
+    if coupling_strategy != "direct":
+        if formulation not in (None, "pressure"):
+            raise ValueError(
+                "The staggered strategy supports only formulation='pressure'."
+            )
+        if problem is not None:
+            raise ValueError(
+                "Custom problem instances are only supported with "
+                "coupling_strategy='direct'."
+            )
+    if problem is None and tracking_method not in TRACKING_METHODS:
+        raise ValueError(
+            f"Unknown tracking method: {tracking_method!r}; choose from {TRACKING_METHODS}."
+        )
 
 
 def _ordered_by_id(components, strict=False):
@@ -1024,11 +1070,14 @@ class Network:
         retained in the pipe are the same. None keeps the current setting."""
         from GasNetSim.simulation.strategies import DirectStrategy, StaggeredStrategy
 
+        check_simulation_options(
+            tracking_method=tracking_method,
+            coupling_strategy=coupling_strategy,
+            formulation=formulation,
+            batch_outflow=batch_outflow,
+            problem=problem,
+        )
         if batch_outflow is not None:
-            if batch_outflow not in BATCH_OUTFLOW_RULES:
-                raise ValueError(
-                    f"Unknown batch_outflow {batch_outflow!r}; choose from {BATCH_OUTFLOW_RULES}."
-                )
             self.batch_outflow = batch_outflow
 
         common = dict(
@@ -1046,25 +1095,10 @@ class Network:
                 self, **common
             )
 
-        if coupling_strategy in ("staggered", "outer_picard"):
-            if formulation not in (None, "pressure"):
-                raise ValueError(
-                    "The staggered strategy supports only formulation='pressure'."
-                )
-            if problem is not None:
-                raise ValueError(
-                    "Custom problem instances are only supported with "
-                    "coupling_strategy='direct'."
-                )
-            return StaggeredStrategy(
-                solver=solver,
-                coupling_max_iter=coupling_max_iter,
-                coupling_tol=coupling_tol,
-                outer_pressure_tol=outer_pressure_tol,
-                composition_relaxation_factor=composition_relaxation_factor,
-            ).solve(self, **common)
-
-        raise ValueError(
-            f"Unknown coupling_strategy: {coupling_strategy!r}. "
-            "Available: ['direct', 'staggered']"
-        )
+        return StaggeredStrategy(
+            solver=solver,
+            coupling_max_iter=coupling_max_iter,
+            coupling_tol=coupling_tol,
+            outer_pressure_tol=outer_pressure_tol,
+            composition_relaxation_factor=composition_relaxation_factor,
+        ).solve(self, **common)

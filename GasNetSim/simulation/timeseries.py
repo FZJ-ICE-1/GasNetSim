@@ -11,11 +11,12 @@ import pandas as pd
 from pathlib import Path
 import logging
 import copy
+import inspect
 import os
 from tqdm import tqdm
 from typing import Dict, List
 
-from ..components.network import Network
+from ..components.network import Network, check_simulation_options
 from .results import (
     ResultRecorder,
     check_result_configuration,
@@ -159,6 +160,21 @@ def run_snapshot(
     return network
 
 
+def check_time_series_options(**simulation_options):
+    """Raise for options Network.simulation would reject: TypeError for an
+    unknown keyword, ValueError for an unknown option value."""
+    try:
+        inspect.signature(Network.simulation).bind(None, **simulation_options)
+    except TypeError as e:
+        raise TypeError(f"Invalid simulation option: {e}") from None
+    check_simulation_options(**{
+        key: simulation_options[key]
+        for key in ("tracking_method", "coupling_strategy", "formulation",
+                    "batch_outflow", "problem")
+        if key in simulation_options
+    })
+
+
 def not_converged(time_step, ts_variables):
     logger.error(f"CalculationNotConverged at time step {time_step}.")
     if not ts_variables["continue_on_divergence"]:
@@ -247,6 +263,14 @@ def run_time_series(
     # Ensure profiles are not empty
     if profiles.empty:
         raise ValueError("Profiles data is empty. Please provide valid profile data.")
+    if profile_type not in ("volumetric", "energy"):
+        raise ValueError(f"Unknown profile type {profile_type}!")
+    # Configuration errors are raised here, not recorded as failed time steps.
+    check_time_series_options(
+        tol=tolerance, max_iter=max_iter, use_cuda=use_cuda,
+        tracking_method=tracking_method, time_step=time_step,
+        underrelaxation_factor=underrelaxation_factor, **simulation_kwargs,
+    )
 
     # Initialize
     full_network = copy.deepcopy(network)
@@ -306,8 +330,11 @@ def run_time_series(
                 else:
                     raise ValueError(f"Unknown profile type {profile_type}!")
             # If node is not a reference node and has no profile data, keep existing flow values
+        # Only the solve is guarded: an error while recording or writing
+        # results is not a failed step and propagates, so that every time
+        # step gets exactly one result row.
         try:
-            full_network = run_snapshot(
+            solved = run_snapshot(
                 network=work,
                 tracking_method=tracking_method,
                 tol=tolerance,
@@ -317,8 +344,6 @@ def run_time_series(
                 use_cuda=use_cuda,
                 **simulation_kwargs,
             )
-            pressure_prev = full_network.save_pressure_values()
-            recorder.record(full_network, t)
         except STEP_FAILURE_ERRORS as e:
             logger.error("Time step %s failed: %s: %s", t, type(e).__name__, e)
             if log_errors:
@@ -326,6 +351,10 @@ def run_time_series(
                 # network per step would hold a full network per failure.
                 error_log.append((t, type(e).__name__, str(e)))
             recorder.record_failed(t)
+            continue
+        full_network = solved
+        pressure_prev = full_network.save_pressure_values()
+        recorder.record(full_network, t)
 
     results = recorder.finish()
 
