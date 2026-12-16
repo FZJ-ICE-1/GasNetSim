@@ -78,6 +78,8 @@ class Pipeline:
         self.composition_history = np.array([])
         self.batch_location_history = np.array([])
         self.outflow_composition = None
+        # Flow direction (+1/-1) the batch state above is stored in.
+        self.batch_direction = None
 
     def update_gas_mixture(self):
         if self.flow_rate is None or self.flow_rate >= 0:

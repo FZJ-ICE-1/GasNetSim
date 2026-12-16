@@ -5,6 +5,7 @@ import numpy as np
 
 from .base_strategy import Strategy
 from .direct import DirectStrategy
+from ..formulations.composition_tracker import snapshot_batch_state
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,14 @@ class StaggeredStrategy(Strategy):
 
         previous_pressure = None
 
+        # Batch state at the start of the time step. Every composition step
+        # restores it and advances the batches from there, so the gas moves
+        # once per time step however many outer iterations are needed.
+        if tracking_method == "batch_tracking" and network.pipelines:
+            cached_batch_information = snapshot_batch_state(network.pipelines)
+        else:
+            cached_batch_information = {}
+
         try:
             for outer_iter in range(1, self.coupling_max_iter + 1):
                 if outer_iter > 1:
@@ -124,16 +133,6 @@ class StaggeredStrategy(Strategy):
 
                 # --- Composition step (pressure frozen) ---
                 network.run_composition_initialization = True
-                if tracking_method == "batch_tracking" and network.pipelines:
-                    cached_batch_information = {
-                        i: (
-                            p.batch_location_history.copy(),
-                            p.composition_history.copy(),
-                        )
-                        for i, p in network.pipelines.items()
-                    }
-                else:
-                    cached_batch_information = {}
                 network.composition_initialization(
                     tracking_method=tracking_method,
                     time_step=time_step,

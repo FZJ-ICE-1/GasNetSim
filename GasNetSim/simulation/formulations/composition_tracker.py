@@ -14,6 +14,33 @@ logger = logging.getLogger(__name__)
 _N_SPECIES = 21  # number of EOS composition entries
 
 
+def snapshot_batch_state(pipelines) -> dict:
+    """
+    Copy each pipeline's batch state: head locations, batch compositions, the
+    gas ahead of the front-most head (outflow_composition) and the flow
+    direction the state is stored in. For new pipes, capture both possible
+    discharge-end compositions before any solver pass can change them.
+    CompositionTracker restores the state before
+    every evaluation, so each evaluation advances the state of the start of
+    the time step.
+    """
+    if not pipelines:
+        return {}
+    return {
+        i: (
+            list(p.batch_location_history),
+            list(p.composition_history),
+            None if p.outflow_composition is None else np.array(p.outflow_composition, copy=True),
+            getattr(p, "batch_direction", None),
+            {
+                node.index: node.gas_mixture.eos_composition.copy()
+                for node in (p.inlet, p.outlet)
+            } if p.outflow_composition is None else None,
+        )
+        for i, p in pipelines.items()
+    }
+
+
 def _allclose_with_nan(a, b, rtol=1e-3, atol=1e-4):
     nan_equal = np.isnan(a) & np.isnan(b)
     close_equal = np.isclose(a, b, rtol=rtol, atol=atol, equal_nan=False)
@@ -85,13 +112,20 @@ class CompositionTracker:
         # (no incoming flow) keep their own composition.
         for node in network.nodes.values():
             node.gas_mixture.eos_composition_tmp = node.gas_mixture.eos_composition.copy()
-
         # Restore batch history snapshot before each pass so the batch state
         # isn't advanced multiple times within one Newton iteration.
         if self.tracking_method == "batch_tracking" and network.pipelines is not None:
+            self._start_compositions = {}
             for i, pipeline in network.pipelines.items():
-                pipeline.batch_location_history = self.cached_batch_information[i][0][:]
-                pipeline.composition_history = self.cached_batch_information[i][1][:]
+                locations, compositions, gas_ahead, direction, initial = (
+                    self.cached_batch_information[i]
+                )
+                if initial is not None:
+                    self._start_compositions.update(initial)
+                pipeline.batch_location_history = locations[:]
+                pipeline.composition_history = compositions[:]
+                pipeline.outflow_composition = gas_ahead
+                pipeline.batch_direction = direction
 
         edge_order = self._get_edge_order()
 
@@ -358,13 +392,21 @@ class CompositionTracker:
             if sign >= 0:
                 upstream_id = connection.inlet_index
                 downstream_id = connection.outlet_index
-                inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-                outflow_comp = network.nodes[downstream_id].gas_mixture.eos_composition_tmp
             else:
                 upstream_id = connection.outlet_index
                 downstream_id = connection.inlet_index
-                inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
-                outflow_comp = network.nodes[downstream_id].gas_mixture.eos_composition_tmp
+            inflow_comp = network.nodes[upstream_id].gas_mixture.eos_composition_tmp
+
+            # The gas ahead of the front-most batch is the pipe's own, kept in
+            # outflow_composition. A pipe without a batch state yet is taken
+            # to be filled with the gas its discharge-end node held before
+            # the first solver evaluation of this time step.
+            if connection.outflow_composition is None:
+                gas_ahead = self._start_compositions[downstream_id]
+                previous_direction = None
+            else:
+                gas_ahead = connection.outflow_composition
+                previous_direction = getattr(connection, "batch_direction", None)
 
             (
                 connection.batch_location_history,
@@ -375,11 +417,14 @@ class CompositionTracker:
                 velocity,
                 connection.length,
                 inflow_comp,
-                outflow_comp,
+                gas_ahead,
                 connection.batch_location_history,
                 connection.composition_history,
+                previous_direction=previous_direction,
             )
             connection.outflow_composition = outflow_comp
+            if velocity:
+                connection.batch_direction = 1 if velocity > 0 else -1
 
             if not flow_rate:
                 continue
