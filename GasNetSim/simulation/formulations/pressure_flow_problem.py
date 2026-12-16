@@ -3,7 +3,7 @@ import logging
 import numpy as np
 
 from .pressure_problem import PressureProblem, STATE_MAX_ITER
-from GasNetSim.components.pipeline import Pipeline, ZERO_FLOW_SMOOTHING_PA2
+from GasNetSim.components.pipeline import Pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ class PressureFlowProblem(PressureProblem):
     @staticmethod
     def _pipe_law_residual_and_slope(pipe, q):
         """Weighted pipe-law error (sm3/s) and dQ/dd at the supplied flow."""
-        delta2 = ZERO_FLOW_SMOOTHING_PA2**2
+        delta2 = pipe.zero_flow_smoothing() ** 2
         c = pipe.calculate_coefficient_for_iteration() * pipe.conversion_factor
         drive = (
             pipe.inlet.pressure**2 - pipe.outlet.pressure**2

@@ -70,6 +70,8 @@ class PressureProblem(Problem):
         run_composition_tracking: bool = True,
     ):
         self.network = network
+        # The pipes' zero-flow smoothing stays fixed during the solve.
+        network.apply_zero_flow_smoothing()
         self.use_cuda = use_cuda
         self.sparse_matrix = sparse_matrix
         self.tracking_method = tracking_method

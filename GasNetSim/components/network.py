@@ -113,6 +113,7 @@ class Network:
         self.reference_nodes = self.find_reference_nodes()
         self.non_junction_nodes = self.find_non_junction_nodes()
         self.junction_nodes = self.find_junction_nodes()
+        self.apply_zero_flow_smoothing()
         self.run_initialization = run_initialization
         self.pressure_prev = pressure_prev
         self.run_composition_initialization = run_composition_initialization
@@ -184,6 +185,26 @@ class Network:
         """
         return len(self.nodes)
     
+    def zero_flow_reference_pressure(self):
+        """Pressure [Pa] that sets the pipes' zero-flow smoothing: the largest
+        reference-node pressure, else the largest known nodal pressure."""
+        reference = [self.nodes[n].pressure for n in getattr(self, "reference_nodes", None) or []
+                     if self.nodes[n].pressure]
+        known = reference or [node.pressure for node in self.nodes.values() if node.pressure]
+        if not known:
+            raise ValueError("No nodal pressure to set the zero-flow smoothing from.")
+        return max(abs(p) for p in known)
+
+    def apply_zero_flow_smoothing(self):
+        """Set every pipeline's zero-flow smoothing parameter from the network's
+        reference pressure (see pipeline.ZERO_FLOW_SMOOTHING_RELATIVE). Called on
+        construction and at the start of each solve, so it is fixed during one."""
+        if not self.pipelines:
+            return
+        delta = zero_flow_smoothing_pa2(self.zero_flow_reference_pressure())
+        for pipe in self.pipelines.values():
+            pipe.zero_flow_smoothing_pa2 = delta
+
     def _create_connection_mappings(self):
         """
         Create index mappings for connections after all edge components are combined.
@@ -747,10 +768,6 @@ class Network:
                     jacobian_mat[j][i] -= total_derivative_out
                 else:
                     # Standard pipeline/resistance handling
-                    slope_corr = connection.calc_pipe_slope_correction()
-                    p1 = connection.inlet.pressure
-                    p2 = connection.outlet.pressure
-                    tmp = (abs(p1**2 - p2**2 - slope_corr)) ** (-0.5)
 
                     if i not in non_junction_nodes_sim_indices and j not in non_junction_nodes_sim_indices:
                         jacobian_mat[i][j] += connection.flow_rate_first_order_derivative(

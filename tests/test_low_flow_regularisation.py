@@ -9,7 +9,7 @@ from GasNetSim.components.node import Node
 from GasNetSim.components.pipeline import (
     Pipeline,
     TRANSITION_REYNOLDS_NUMBER,
-    ZERO_FLOW_SMOOTHING_PA2,
+    ZERO_FLOW_SMOOTHING_RELATIVE,
 )
 
 
@@ -55,15 +55,21 @@ def test_zero_flow_has_zero_rate_and_finite_derivative():
 
 
 def test_derivative_matches_finite_difference_near_zero_flow():
-    # 1 Pa difference on a flat pipe: p1^2 - p2^2 = 1.4e7 Pa^2, inside the band
-    pipe = make_pipe(70.0, 70.0 - 1e-5)
+    # Inside the smoothing band: p1^2 - p2^2 = delta on a flat pipe, i.e. a
+    # pressure difference of delta / (2 p), about 0.0035 Pa at 70 bar.
+    pipe = make_pipe(70.0, 70.0)
+    delta = pipe.zero_flow_smoothing()
+    dp = delta / (2 * pipe.inlet.pressure)
+    pipe.outlet.pressure -= dp
     freeze_friction(pipe)
-    q0 = pipe.calc_flow_rate()
-    h = 0.01  # Pa
+    h = 0.01 * dp  # central difference, step well inside the band
     pipe.inlet.pressure += h
-    q1 = pipe.calc_flow_rate()
-    pipe.inlet.pressure -= h
-    assert np.isclose(pipe.flow_rate_first_order_derivative(is_inlet=True), (q1 - q0) / h, rtol=1e-3)
+    q_plus = pipe.calc_flow_rate()
+    pipe.inlet.pressure -= 2 * h
+    q_minus = pipe.calc_flow_rate()
+    pipe.inlet.pressure += h
+    derivative = pipe.flow_rate_first_order_derivative(is_inlet=True)
+    assert np.isclose(derivative, (q_plus - q_minus) / (2 * h), rtol=1e-3)
 
 
 def test_friction_factor_is_finite_at_zero_flow():
@@ -73,7 +79,7 @@ def test_friction_factor_is_finite_at_zero_flow():
     assert np.isfinite(f_zero) and f_zero > 0
     # equals the value at the transition Reynolds number
     assert TRANSITION_REYNOLDS_NUMBER == 2100
-    assert ZERO_FLOW_SMOOTHING_PA2 > 0
+    assert ZERO_FLOW_SMOOTHING_RELATIVE > 0
 
 
 def test_slope_correction_does_not_depend_on_flow_direction():

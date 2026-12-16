@@ -36,8 +36,10 @@ def frozen_properties(monkeypatch):
 
 
 def finite_difference_jacobian(problem, x, rel_step=1e-8):
-    # Central differences. The step is small (about 0.05 Pa) because nearly
-    # idle pipes curve on the scale of the zero-flow regularisation (~70 Pa).
+    # Central differences, step about 0.05 Pa at 70 bar. The networks used
+    # have no idle pipes: an idle pipe's law curves on the scale of the
+    # zero-flow regularisation (delta / (2 p), ~0.0035 Pa at 70 bar), which
+    # test_low_flow_regularisation checks on a single pipe.
     columns = []
     for k in range(x.size):
         h = rel_step * max(abs(x[k]), 1e-3)

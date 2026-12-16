@@ -25,9 +25,24 @@ from GasNetSim.components.gas_mixture.eos.gerg2008_constants import RGERG
 # Low-flow regularisation of the pipe law, see Pipeline.calc_flow_rate().
 # Q = c * d / (d^2 + delta^2)^(1/4) with d = p1^2 - p2^2 - S equals the usual
 # c * sign(d) * sqrt(|d|) to within delta^2 / (4 d^2) once |d| >> delta, but has a
-# finite slope at zero flow. 1e9 Pa^2 corresponds to a pressure difference of about
-# 70 Pa at 70 bar, far below any transport pipe's pressure drop.
-ZERO_FLOW_SMOOTHING_PA2 = 1.0e9
+# finite slope at zero flow. The largest flow difference, about 0.16 c sqrt(delta),
+# occurs near d = delta.
+#
+# delta = ZERO_FLOW_SMOOTHING_RELATIVE * p_ref^2, with p_ref the network's
+# largest reference pressure (Network.apply_zero_flow_smoothing). Since
+# d ~ 2 p dp, this corresponds to a pressure drop of about
+# ZERO_FLOW_SMOOTHING_RELATIVE * p_ref / 2: 0.0035 Pa at 70 bar, 5e-5 Pa at
+# 1 bar. Scaling delta with p_ref^2 makes the regularisation independent of the
+# pressure level. A fixed delta (formerly 1e9 Pa^2, ~70 Pa at 70 bar) is about
+# 5 kPa at 1 bar and changed the flows of a 25 mbar distribution grid by more
+# than its total demand. delta is fixed during a solve, so that the Jacobian
+# is that of the law.
+ZERO_FLOW_SMOOTHING_RELATIVE = 1.0e-9
+
+
+def zero_flow_smoothing_pa2(reference_pressure):
+    """Smoothing parameter delta [Pa^2] for a reference pressure [Pa]."""
+    return ZERO_FLOW_SMOOTHING_RELATIVE * float(reference_pressure) ** 2
 # Friction factors are evaluated at no less than this Reynolds number, see
 # Pipeline.calculate_pipe_friction_factor().
 TRANSITION_REYNOLDS_NUMBER = 2100
@@ -102,6 +117,10 @@ class Pipeline:
         # Filled lazily when batch tracking starts, using the then-current
         # permanent nodal compositions as the pipe's initial boundary state.
         self._boundary_outflow_compositions = {}
+        # Zero-flow smoothing parameter delta [Pa^2]; set by the network
+        # (Network.apply_zero_flow_smoothing), else from this pipe's pressures
+        # on first use (see zero_flow_smoothing).
+        self.zero_flow_smoothing_pa2 = None
 
     def update_gas_mixture(self):
         if self.flow_rate is None or self.flow_rate >= 0:
@@ -431,6 +450,20 @@ class Pipeline:
             # raise ValueError('Got condition case 0.')
             return 0
 
+    def zero_flow_smoothing(self):
+        """Smoothing parameter delta [Pa^2] of the pipe law.
+
+        Set by the network from its reference pressure. A pipe used on its own
+        takes it from the larger of its end pressures at the first call and
+        keeps it, so that the law does not change between evaluations.
+        """
+        if self.zero_flow_smoothing_pa2 is None:
+            pressures = [abs(p) for p in (self.inlet.pressure, self.outlet.pressure) if p]
+            if not pressures:
+                raise ValueError("Zero-flow smoothing needs a pressure at either pipe end.")
+            self.zero_flow_smoothing_pa2 = zero_flow_smoothing_pa2(max(pressures))
+        return self.zero_flow_smoothing_pa2
+
     def calc_flow_rate(self):
         """
         Calculate the volumetric flow rate through the pipe
@@ -442,10 +475,11 @@ class Pipeline:
         slope_correction = self.calc_pipe_slope_correction()
         tmp = self.calculate_coefficient_for_iteration() * self.conversion_factor
 
-        # sign(d) * sqrt(|d|), smoothed at zero flow (ZERO_FLOW_SMOOTHING_PA2) so
+        # sign(d) * sqrt(|d|), smoothed at zero flow (zero_flow_smoothing) so
         # that residual and Jacobian stay finite and consistent for idle pipes.
         drive = p1**2 - p2**2 - slope_correction
-        self.flow_rate = tmp * drive * (drive**2 + ZERO_FLOW_SMOOTHING_PA2**2) ** -0.25
+        delta = self.zero_flow_smoothing()
+        self.flow_rate = tmp * drive * (drive**2 + delta**2) ** -0.25
 
         return self.flow_rate
 
@@ -462,7 +496,7 @@ class Pipeline:
         # Derivative of the smoothed law in calc_flow_rate(): 2 dQ/dd / c, which
         # equals |d|^(-1/2) away from zero flow and stays finite at d = 0.
         drive = p1**2 - p2**2 - slope_corr
-        delta2 = ZERO_FLOW_SMOOTHING_PA2**2
+        delta2 = self.zero_flow_smoothing() ** 2
         tmp = 2.0 * (drive**2 / 2.0 + delta2) / (drive**2 + delta2) ** 1.25
         dsc_dp = self.calc_slope_correction_pressure_derivative(is_inlet)
 

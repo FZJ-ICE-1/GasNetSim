@@ -65,7 +65,11 @@ def test_residual_does_not_depend_on_previous_evaluations(
     first = problem.residual(x).copy()
     for _ in range(3):
         problem.residual(x * (1 + 0.03 * rng.standard_normal(x.size)))
-        np.testing.assert_array_equal(problem.residual(x), first)
+        # Equal to the tolerance of the flow-friction fixed point
+        # (calculate_stable_flow_rate, relative 1e-12), which may settle on a
+        # different last bit from a different starting flow. Before the
+        # residual was a function of x, it differed by up to 8.9 sm3/s.
+        np.testing.assert_allclose(problem.residual(x), first, rtol=1e-12, atol=0)
 
 
 @pytest.fixture(scope="module")
