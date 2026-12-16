@@ -368,65 +368,44 @@ def test_reverse_flow_seeds_the_actual_discharge_end(reverse_flow_network):
     )
 
 
-def test_zero_flow_loop_does_not_raise_a_false_cycle(y_network):
-    """F5: idle connections must not appear in the ordering graph.
+def test_zero_flow_loop_does_not_disturb_the_mixing(y_network):
+    """F5: idle connections carry no gas.
 
-    Propagation skips zero-flow edges, so a loop of them carries no
-    composition and must not trigger "Flow directions form a cycle".
+    A loop of idle connections must neither raise nor change any composition.
     """
-    from GasNetSim.simulation.formulations.composition_tracker import CompositionTracker
+    from GasNetSim.simulation.formulations.composition_tracker import (
+        CompositionTracker,
+        snapshot_batch_state,
+    )
 
     network = _prepare(gns.create_network_from_files(y_network))
     solved = gns.run_snapshot(
-        network, tol=0.1, max_iter=300, tracking_method="batch_tracking",
+        network, tol=0.1, max_iter=300, tracking_method="simple_mixing",
         time_step=3600, underrelaxation_factor=2.0,
     )
-    # force a zero-flow cycle: two idle connections pointing at each other
+
     class IdleEdge:
         flow_rate = 0.0
         flow_velocity = 0.0
         def __init__(self, a, b):
             self.inlet_index, self.outlet_index = a, b
 
-    tracker = CompositionTracker(
-        network=solved, tracking_method="batch_tracking", time_step=3600,
-        cached_batch_information={},
-    )
+    def update():
+        tracker = CompositionTracker(
+            network=solved, tracking_method="simple_mixing", time_step=3600,
+            cached_batch_information=snapshot_batch_state(solved.pipelines),
+        )
+        return tracker.update()
+
+    before = update()
     solved.connections["idle_a"] = IdleEdge(3, 4)
     solved.connections["idle_b"] = IdleEdge(4, 3)
     try:
-        tracker._rebuild_edge_order()
-    except ValueError as exc:            # pragma: no cover - this is the bug
-        raise AssertionError(f"idle loop reported as a flow cycle: {exc}") from exc
+        after = update()
     finally:
         del solved.connections["idle_a"], solved.connections["idle_b"]
-
-
-def test_edge_order_is_rebuilt_when_flow_starts_from_zero():
-    """An idle edge omitted from the DAG must appear when flow starts."""
-    from GasNetSim.simulation.formulations.composition_tracker import CompositionTracker
-
-    class Edge:
-        inlet_index = 1
-        outlet_index = 2
-        flow_velocity = 0.0
-
-        def __init__(self):
-            self.flow_rate = 0.0
-
-    class Network:
-        def __init__(self, edge):
-            self.connections = {1: edge}
-
-    edge = Edge()
-    tracker = CompositionTracker(
-        network=Network(edge), tracking_method="simple_mixing", time_step=3600,
-        cached_batch_information={},
-    )
-
-    assert tracker._get_edge_order() == []
-    edge.flow_rate = 1.0
-    assert tracker._get_edge_order() == [1]
+    np.testing.assert_array_equal(np.isnan(before), np.isnan(after))
+    np.testing.assert_allclose(before[~np.isnan(before)], after[~np.isnan(after)])
 
 
 @pytest.fixture

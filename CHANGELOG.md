@@ -69,6 +69,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   direction, so it is the gas at the physical discharge end. The per-end
   boundary compositions (`Pipeline._boundary_outflow_compositions`) are
   replaced by the stored gas ahead of the front and `Pipeline.batch_direction`.
+- Composition tracking with flow loops. When flow directions formed a cycle,
+  the tracker raised `FlowCycleError` on a first evaluation, and otherwise
+  kept the node order of an earlier iterate, which could leave out a pipe
+  whose flow had restarted and silently return compositions that ignore it
+  (Codex's four-node loop: 100 % instead of 50 % hydrogen). The tracker now
+  solves the mixing equations directly: each connection delivers
+  `A + w * x_upstream` (batch pipes: start-of-step inventory plus the share of
+  gas entering and leaving within the step), and the node compositions are
+  solved per strongly connected component of the connections with `w > 0`.
+  A hydraulic loop is a simultaneous system only where gas circulates within
+  the step. Results without loops are unchanged (German network, 6 h: H2
+  within 5e-11); a step costs about 10 % more time.
 - Known limitation: in a chain of pipes, the gas a pipe discharges by the end
   of a step is admitted to the next pipe as if it had entered over the whole
   step. A composition change can therefore cross several pipes that are short
