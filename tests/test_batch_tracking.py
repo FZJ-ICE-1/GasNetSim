@@ -80,7 +80,8 @@ class TestBatchTracking(unittest.TestCase):
             )
         )
 
-        self.assertEqual([0], batch_location_history)
+        # The gas admitted during the step fills the 1 m it travels.
+        self.assertEqual([1.0], batch_location_history)
         np.testing.assert_array_equal(composition_history[0], self.inlet_composition)
         # self.assertIsNone(inlet_comp)
         # self.assertIsNone(outlet_comp)
@@ -165,12 +166,13 @@ class TestBatchTracking(unittest.TestCase):
                 self.connection.composition_history,
             )
         )
-        self.assertEqual(batch_location_history, [2, 1, 0])
+        # Both batches move 1 m and the admitted gas fills [0, 1].
+        self.assertEqual(batch_location_history, [2, 1, 1])
 
         velocity = -1.0
         inflow_composition = self.inlet_composition if velocity >= 0 else self.outlet_composition
-        outflow_composition = self.outlet_composition if velocity >= 0 else self.inlet_composition
-        # Reverse flow
+        # Reverse flow: the state is stored for forward flow, with the gas
+        # beyond the front returned by the forward step.
         batch_location_history, composition_history, outflow_composition = (
             batch_tracking(
                 1,
@@ -180,11 +182,14 @@ class TestBatchTracking(unittest.TestCase):
                 outflow_composition,
                 batch_location_history,
                 composition_history,
+                previous_direction=1,
             )
         )
 
-        self.assertEqual([4.5, 1], batch_location_history)
-        np.testing.assert_array_equal(outflow_composition, np.array([6] * 21))
+        # The admitted gas [0, 1] and the empty batch at x = 1 leave through
+        # x = 0; the batch that was at [1, 2] is now at the discharge end.
+        self.assertEqual([3.5, 1], batch_location_history)
+        np.testing.assert_array_equal(outflow_composition, np.array([5] * 21))
 
     def test_batch_exactly_at_boundary(self):
         self.connection.batch_location_history = [4.5]
@@ -212,7 +217,7 @@ class TestBatchTracking(unittest.TestCase):
         outflow_composition = self.outlet_composition if velocity >= 0 else self.inlet_composition
 
         # Forward flow
-        batch_location_history, composition_history, _ = batch_tracking(
+        batch_location_history, composition_history, outflow_composition = batch_tracking(
             1,
             velocity,
             self.length,
@@ -224,7 +229,6 @@ class TestBatchTracking(unittest.TestCase):
 
         velocity = -1.0
         inflow_composition = self.inlet_composition if velocity >= 0 else self.outlet_composition
-        outflow_composition = self.outlet_composition if velocity >= 0 else self.inlet_composition
         # Reverse flow immediately after forward flow
         batch_location_history, composition_history, _ = batch_tracking(
             1,
@@ -234,10 +238,11 @@ class TestBatchTracking(unittest.TestCase):
             outflow_composition,
             batch_location_history,
             composition_history,
+            previous_direction=1,
         )
 
         self.assertEqual(
-            [4.5, 1],
+            [3.5, 1],
             batch_location_history,
         )
         self.assertEqual(2, len(composition_history))

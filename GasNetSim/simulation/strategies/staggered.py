@@ -5,6 +5,7 @@ import numpy as np
 
 from .base_strategy import Strategy
 from .direct import DirectStrategy
+from ..formulations.composition_tracker import snapshot_batch_state
 
 logger = logging.getLogger(__name__)
 
@@ -125,13 +126,7 @@ class StaggeredStrategy(Strategy):
                 # --- Composition step (pressure frozen) ---
                 network.run_composition_initialization = True
                 if tracking_method == "batch_tracking" and network.pipelines:
-                    cached_batch_information = {
-                        i: (
-                            p.batch_location_history.copy(),
-                            p.composition_history.copy(),
-                        )
-                        for i, p in network.pipelines.items()
-                    }
+                    cached_batch_information = snapshot_batch_state(network.pipelines)
                 else:
                     cached_batch_information = {}
                 network.composition_initialization(

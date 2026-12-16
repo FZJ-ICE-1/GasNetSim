@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add modular `Problem`/`Solver` interfaces for simulation internals
 - Add an optional `staggered` coupling strategy for composition-sensitive cases (`coupling_strategy="staggered"`)
 
+### Fixed
+- Batch tracking admitted the gas entering a pipe during a time step with zero
+  length, so each pipe delayed a change in composition by one time step. The
+  admitted gas now fills the distance it travels in the step.
+- Batch tracking took the gas ahead of a pipe's front-most batch from the
+  downstream node's current composition, a mix of everything arriving there.
+  Pipes now keep their own (`outflow_composition`), and the batch state of the
+  start of a time step, including it, is restored before every evaluation.
+- A flow reversal read a pipe's batch state as if it had been stored for the
+  new direction. The state is now re-expressed for the new direction
+  (`batch_tracking(..., previous_direction=)`, `Pipeline.batch_direction`).
+- Known limitation: in a chain of pipes, the gas a pipe discharges by the end
+  of a step is admitted to the next pipe as if it had entered over the whole
+  step. Composition changes therefore cross several pipes that are short
+  compared with the distance travelled per step too early (previously, each
+  pipe delayed them by one step).
+
 
 ## v0.2.2
 

@@ -466,17 +466,12 @@ class Network:
 
         from GasNetSim.simulation.formulations.composition_tracker import (
             CompositionTracker,
+            snapshot_batch_state,
         )
 
         if cached_batch_information is None:
             if tracking_method == "batch_tracking" and self.pipelines is not None:
-                cached_batch_information = {
-                    i: (
-                        pipeline.batch_location_history.copy(),
-                        pipeline.composition_history.copy(),
-                    )
-                    for i, pipeline in self.pipelines.items()
-                }
+                cached_batch_information = snapshot_batch_state(self.pipelines)
             else:
                 cached_batch_information = {}
 
