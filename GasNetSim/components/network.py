@@ -58,6 +58,7 @@ def check_simulation_options(
     formulation=None,
     batch_outflow=None,
     problem=None,
+    coupling_max_iter=20,
 ):
     """Raise ValueError for an option value Network.simulation does not accept.
 
@@ -88,6 +89,8 @@ def check_simulation_options(
                 "Custom problem instances are only supported with "
                 "coupling_strategy='direct'."
             )
+        if coupling_max_iter < 1:
+            raise ValueError("coupling_max_iter must be at least 1.")
     if problem is None and tracking_method not in TRACKING_METHODS:
         raise ValueError(
             f"Unknown tracking method: {tracking_method!r}; choose from {TRACKING_METHODS}."
@@ -1076,6 +1079,7 @@ class Network:
             formulation=formulation,
             batch_outflow=batch_outflow,
             problem=problem,
+            coupling_max_iter=coupling_max_iter,
         )
         if batch_outflow is not None:
             self.batch_outflow = batch_outflow

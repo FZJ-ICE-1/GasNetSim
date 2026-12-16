@@ -131,10 +131,14 @@ def test_invalid_simulation_option_is_raised_before_the_run(monkeypatch):
         ({"batch_outflow": "typo"}, ValueError, "Unknown batch_outflow"),
         ({"coupling_strategy": "staggered", "formulation": "pressure_flow"}, ValueError,
          "staggered strategy supports only"),
+        ({"coupling_strategy": "staggered", "coupling_max_iter": 0}, ValueError,
+         "coupling_max_iter must be at least 1"),
+        ({"formulation": "pressure_flow", "sparse_matrix": True}, NotImplementedError,
+         "dense CPU matrix"),
         ({"formulaton": "pressure"}, TypeError, "Invalid simulation option"),
         ({"profile_type": "typo"}, ValueError, "Unknown profile type"),
     ):
-        kwargs = {"profile_type": "volumetric", "tracking_method": "no_mixing", **options}
+        kwargs = {"profile_type": "volumetric", "tracking_method": "simple_mixing", **options}
         with pytest.raises(error, match=match):
             run_time_series(network, profiles, save_to_file=False, log_errors=False, **kwargs)
 

@@ -160,9 +160,12 @@ def run_snapshot(
     return network
 
 
-def check_time_series_options(**simulation_options):
-    """Raise for options Network.simulation would reject: TypeError for an
-    unknown keyword, ValueError for an unknown option value."""
+def check_time_series_options(network, **simulation_options):
+    """Raise for options Network.simulation would reject on every step:
+    TypeError for an unknown keyword, ValueError for an invalid option value,
+    NotImplementedError for a formulation the network or options exclude."""
+    from .formulations.pressure_flow_problem import PressureFlowProblem
+
     try:
         inspect.signature(Network.simulation).bind(None, **simulation_options)
     except TypeError as e:
@@ -170,9 +173,18 @@ def check_time_series_options(**simulation_options):
     check_simulation_options(**{
         key: simulation_options[key]
         for key in ("tracking_method", "coupling_strategy", "formulation",
-                    "batch_outflow", "problem")
+                    "batch_outflow", "problem", "coupling_max_iter")
         if key in simulation_options
     })
+    if (simulation_options.get("formulation") == "pressure_flow"
+            and simulation_options.get("problem") is None):
+        reason = PressureFlowProblem.unsupported_reason(
+            network,
+            simulation_options.get("use_cuda", False),
+            simulation_options.get("sparse_matrix", False),
+        )
+        if reason:
+            raise NotImplementedError(reason)
 
 
 def not_converged(time_step, ts_variables):
@@ -267,6 +279,7 @@ def run_time_series(
         raise ValueError(f"Unknown profile type {profile_type}!")
     # Configuration errors are raised here, not recorded as failed time steps.
     check_time_series_options(
+        network,
         tol=tolerance, max_iter=max_iter, use_cuda=use_cuda,
         tracking_method=tracking_method, time_step=time_step,
         underrelaxation_factor=underrelaxation_factor, **simulation_kwargs,
