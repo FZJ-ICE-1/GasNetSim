@@ -9,7 +9,7 @@
 from scipy.constants import bar
 
 from .gas_mixture.typical_mixture_composition import NATURAL_GAS_gri30
-from .gas_mixture.gas_mixture import calculate_gas_mixture, reference_temperatures
+from .gas_mixture.gas_mixture import calculate_gas_mixture, reference_conditions
 from .gas_mixture import standard_conditions
 from ..utils.exception import InitializationError
 
@@ -104,8 +104,8 @@ class Node:
                 raise InitializationError(f"Either pressure or flow should be known: node {self.index}.")
 
     def update_gas_mixture(self):
-        # Keep the reference temperatures the node's mixture was calculated with.
-        references = reference_temperatures(self.gas_mixture)
+        # Keep the reference conditions the node's mixture was calculated with.
+        references = reference_conditions(self.gas_mixture)
         try:
             self.gas_mixture = calculate_gas_mixture(
                 composition=self.get_mole_fraction(),

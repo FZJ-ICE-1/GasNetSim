@@ -21,7 +21,7 @@ from collections import OrderedDict
 from .gas_mixture.gas_mixture import (
     calculate_gas_mixture,
     properties_are_current,
-    reference_temperatures,
+    reference_conditions,
     sync_composition_from_eos,
     update_gas_mixture,
 )
@@ -839,7 +839,7 @@ class Network:
                     composition=gas_mixture.eos_composition,
                     method=gas_mixture.method,
                     viscosity_method=gas_mixture.viscosity_method,
-                    **reference_temperatures(gas_mixture),
+                    **reference_conditions(gas_mixture),
                 )
             # self.nodes[node_id].update_gas_mixture()
 
