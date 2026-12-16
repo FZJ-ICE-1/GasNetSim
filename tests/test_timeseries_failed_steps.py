@@ -86,3 +86,28 @@ def test_programming_error_stops_the_run(monkeypatch):
             network, _three_steps(network), profile_type="volumetric", tolerance=1e-6,
             tracking_method="no_mixing", save_to_file=False, log_errors=False,
         )
+
+
+def test_gas_state_error_fails_only_that_step(monkeypatch, tmp_path):
+    # An iterate that leaves the EOS domain (e.g. negative pressure).
+    from GasNetSim.utils.exception import GasStateError
+    _fail_at_step_one(monkeypatch, GasStateError("p=-1e5 Pa"))
+    network = gns.create_network_from_folder(IRISH13)
+    results = run_time_series(
+        network, _three_steps(network), profile_type="volumetric", tolerance=1e-6,
+        tracking_method="no_mixing", save_to_file=False,
+        output_filename=str(tmp_path / "run"),
+    )
+    assert results["converged"] == [True, False, True]
+
+
+def test_type_error_stops_the_run(monkeypatch):
+    # A TypeError is a programming or input error, not a failed solve.
+    import pytest
+    _fail_at_step_one(monkeypatch, TypeError("unsupported operand type(s)"))
+    network = gns.create_network_from_folder(IRISH13)
+    with pytest.raises(TypeError):
+        run_time_series(
+            network, _three_steps(network), profile_type="volumetric", tolerance=1e-6,
+            tracking_method="no_mixing", save_to_file=False, log_errors=False,
+        )

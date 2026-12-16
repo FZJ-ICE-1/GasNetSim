@@ -6,6 +6,7 @@
 #     Last change on 8/7/24, 2:20 PM
 #     Last change by yifei
 #    *****************************************************************************
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Mapping, Union
@@ -14,6 +15,7 @@ import numpy as np
 from scipy.constants import atm, zero_Celsius
 
 from . import standard_conditions
+from ...utils.exception import GasStateError
 from .eos import (
     calculate_gerg2008_properties,
     convert_gerg2008_to_dictionary,
@@ -101,6 +103,7 @@ def calculate_gas_mixture(
     (see reference_conditions), so that recalculating it keeps them even if
     the standard conditions are changed later.
     """
+    _check_gas_state(pressure, temperature)
     if T_ref_dens_degreeC is None:
         T_ref_dens_degreeC = standard_conditions.STANDARD_TEMPERATURE - zero_Celsius
     if T_ref_comb_degreeC is None:
@@ -207,6 +210,21 @@ def properties_are_current(
         and abs(pressure - p0) <= pressure_rtol * abs(p0)
         and float(np.max(np.abs(np.asarray(eos_composition) - c0))) <= composition_atol
     )
+
+
+def _check_gas_state(pressure, temperature):
+    """Reject states the EOS cannot evaluate, instead of returning meaningless
+    properties (a negative pressure gave Z = 1 and density 0, NaN propagated,
+    zero divided by zero)."""
+    if pressure is None or temperature is None:
+        # Missing input, not a state reached by an iteration (Node falls back
+        # to a default state on this).
+        raise TypeError(f"Gas state needs pressure and temperature, got p={pressure!r}, T={temperature!r}.")
+    if not (math.isfinite(pressure) and pressure > 0 and math.isfinite(temperature) and temperature > 0):
+        raise GasStateError(
+            f"Gas state outside the equation of state's domain: p={pressure!r} Pa, T={temperature!r} K "
+            "(both must be finite and positive)."
+        )
 
 
 def reference_conditions(gas_mixture: GasMixture) -> dict:

@@ -47,12 +47,14 @@ VALID_RESULT_KEYS = [
 
 
 # Exceptions that end one time step without a solution: non-convergence
-# (RuntimeError), a flow-direction cycle or an EOS evaluation outside its range
-# (ValueError, including numpy's LinAlgError for a singular Jacobian),
-# missing values (TypeError) and arithmetic failures (ArithmeticError). The
-# step is stored as NaN and the run continues. Anything else, e.g. KeyError or
-# AttributeError, is a programming or input error and stops the run.
-STEP_FAILURE_ERRORS = (RuntimeError, TypeError, ValueError, ArithmeticError)
+# (RuntimeError), a flow-direction cycle or a gas state outside the EOS domain,
+# e.g. an iterate with negative pressure (ValueError, including GasStateError
+# and numpy's LinAlgError for a singular Jacobian), and arithmetic failures
+# (ArithmeticError). The step is stored as NaN and the run continues. Anything
+# else, e.g. TypeError, KeyError or AttributeError, is a programming or input
+# error and stops the run. (TypeError was caught because the EOS raised it for
+# negative pressures; calculate_gas_mixture now raises GasStateError.)
+STEP_FAILURE_ERRORS = (RuntimeError, ValueError, ArithmeticError)
 
 
 def read_profiles(file_path, sep=";"):
