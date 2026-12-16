@@ -58,6 +58,9 @@ class PressureFlowProblem(PressureProblem):
             return "PressureFlowProblem assembles a dense CPU matrix."
         return None
 
+    # Pipe flows are unknowns here; idle dead ends stay in the system.
+    ELIMINATE_IDLE_DEAD_ENDS = False
+
     def __init__(self, network, **kwargs):
         reason = self.unsupported_reason(
             network, kwargs.get("use_cuda"), kwargs.get("sparse_matrix")

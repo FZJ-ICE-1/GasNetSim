@@ -81,6 +81,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A hydraulic loop is a simultaneous system only where gas circulates within
   the step. Results without loops are unchanged (German network, 6 h: H2
   within 5e-11); a step costs about 10 % more time.
+- Idle dead ends (junctions without demand or supply at the end of a pipe,
+  and branches of them) are taken out of the Newton system of the pressure
+  formulation: their pipe flows are set to zero and their pressures follow
+  from the neighbour's through the pipe law at zero flow (hydrostatic on
+  inclined pipes). The Jacobian is the Schur complement, i.e. the exact
+  derivative with the dead ends' balances satisfied. Solved as unknowns,
+  round-off flows of either sign switched the gas at an inclined dead end
+  and with it the elevation term; a four-node case with methane in an uphill
+  dead end did not converge in 300 iterations and now converges. The
+  pressure-flow formulation keeps them.
 - Known limitation: in a chain of pipes, the gas a pipe discharges by the end
   of a step is admitted to the next pipe as if it had entered over the whole
   step. A composition change can therefore cross several pipes that are short
