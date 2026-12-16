@@ -26,14 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop, so the batches advanced once per outer iteration instead of once per
   time step. The snapshot is now taken once per time step.
 - A pipe without a batch state was filled with its discharge-end node's gas as
-  other pipes had already changed it during the same pass, so the result
-  depended on the order in which pipes were processed. It is now filled with
-  the node's gas from before the pass.
+  other pipes, or earlier solver evaluations of the same step, had already
+  changed it, so the result depended on the order of processing and on the
+  coupling strategy. It is now filled with the gas its end nodes held at the
+  start of the time step (captured in the batch snapshot).
 - Known limitation: in a chain of pipes, the gas a pipe discharges by the end
   of a step is admitted to the next pipe as if it had entered over the whole
-  step. Composition changes therefore cross several pipes that are short
+  step. A composition change can therefore cross several pipes that are short
   compared with the distance travelled per step too early (previously, each
-  pipe delayed them by one step).
+  pipe delayed it by one step). For eight 100 m pipes and 150 m per step, a
+  one-step hydrogen pulse reaches the end in step 0 instead of step 5.
 
 
 ## v0.2.2

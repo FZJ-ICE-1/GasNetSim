@@ -18,7 +18,9 @@ def snapshot_batch_state(pipelines) -> dict:
     """
     Copy each pipeline's batch state: head locations, batch compositions, the
     gas ahead of the front-most head (outflow_composition) and the flow
-    direction the state is stored in. CompositionTracker restores it before
+    direction the state is stored in. For new pipes, capture both possible
+    discharge-end compositions before any solver pass can change them.
+    CompositionTracker restores the state before
     every evaluation, so each evaluation advances the state of the start of
     the time step.
     """
@@ -30,6 +32,10 @@ def snapshot_batch_state(pipelines) -> dict:
             list(p.composition_history),
             None if p.outflow_composition is None else np.array(p.outflow_composition, copy=True),
             getattr(p, "batch_direction", None),
+            {
+                node.index: node.gas_mixture.eos_composition.copy()
+                for node in (p.inlet, p.outlet)
+            } if p.outflow_composition is None else None,
         )
         for i, p in pipelines.items()
     }
@@ -106,19 +112,16 @@ class CompositionTracker:
         # (no incoming flow) keep their own composition.
         for node in network.nodes.values():
             node.gas_mixture.eos_composition_tmp = node.gas_mixture.eos_composition.copy()
-        # Node compositions before this pass, for filling pipes that have no
-        # batch state yet: eos_composition_tmp changes during the pass as
-        # pipes discharge into their nodes.
-        self._start_compositions = {
-            node_id: node.gas_mixture.eos_composition_tmp.copy()
-            for node_id, node in network.nodes.items()
-        }
-
         # Restore batch history snapshot before each pass so the batch state
         # isn't advanced multiple times within one Newton iteration.
         if self.tracking_method == "batch_tracking" and network.pipelines is not None:
+            self._start_compositions = {}
             for i, pipeline in network.pipelines.items():
-                locations, compositions, gas_ahead, direction = self.cached_batch_information[i]
+                locations, compositions, gas_ahead, direction, initial = (
+                    self.cached_batch_information[i]
+                )
+                if initial is not None:
+                    self._start_compositions.update(initial)
                 pipeline.batch_location_history = locations[:]
                 pipeline.composition_history = compositions[:]
                 pipeline.outflow_composition = gas_ahead
@@ -397,7 +400,7 @@ class CompositionTracker:
             # The gas ahead of the front-most batch is the pipe's own, kept in
             # outflow_composition. A pipe without a batch state yet is taken
             # to be filled with the gas its discharge-end node held before
-            # this pass (not as other pipes have since changed it).
+            # the first solver evaluation of this time step.
             if connection.outflow_composition is None:
                 gas_ahead = self._start_compositions[downstream_id]
                 previous_direction = None
