@@ -316,11 +316,12 @@ class CompositionTracker:
         flow_sum = np.zeros(n_nodes)
         self._seed_nodal_supplies(composition_sum, flow_sum)
 
-        incoming = {}  # downstream node -> [(flow, A, w, upstream node)]
+        incoming = {}  # downstream node -> [(flow, A, w, upstream node, connection)]
         batch_pipes = []  # (connection, upstream node, state)
         for connection in network.connections.values():
             flow_rate = connection.flow_rate
             if not flow_rate:
+                connection.delivered_composition = None
                 continue
             if self._flow_sign(connection) >= 0:
                 upstream_id, downstream_id = connection.inlet_index, connection.outlet_index
@@ -329,7 +330,7 @@ class CompositionTracker:
             constant, weight, state = self._edge_delivery(connection, downstream_id)
             abs_flow = abs(flow_rate)
             incoming.setdefault(downstream_id, []).append(
-                (abs_flow, constant, weight, upstream_id)
+                (abs_flow, constant, weight, upstream_id, connection)
             )
             flow_sum[index(downstream_id)] += abs_flow
             if state is not None:
@@ -351,7 +352,7 @@ class CompositionTracker:
         coupling = nx.DiGraph()
         coupling.add_nodes_from(unknown)
         for downstream_id in unknown:
-            for _, _, weight, upstream_id in incoming.get(downstream_id, ()):
+            for _, _, weight, upstream_id, _ in incoming.get(downstream_id, ()):
                 if weight > 0 and upstream_id in unknown_set:
                     coupling.add_edge(upstream_id, downstream_id)
 
@@ -365,10 +366,13 @@ class CompositionTracker:
 
         # Composition of the gas arriving at each node with inflow (reported
         # also for reference and shortpipe-inlet nodes, whose own gas is fixed).
+        # Each connection records the gas it delivers in this step.
         for downstream_id, edges in incoming.items():
             i = index(downstream_id)
-            for flow, constant, weight, upstream_id in edges:
-                composition_sum[:, i] += flow * (constant + weight * gas[upstream_id])
+            for flow, constant, weight, upstream_id, connection in edges:
+                delivered = constant + weight * gas[upstream_id]
+                connection.delivered_composition = delivered
+                composition_sum[:, i] += flow * delivered
 
         for connection, upstream_id, state in batch_pipes:
             self._advance_batches(connection, gas[upstream_id], state)
@@ -397,7 +401,7 @@ class CompositionTracker:
             i = index(node_id)
             matrix[k, k] += flow_sum[i]
             rhs[k] += supply_sum[:, i]
-            for flow, constant, weight, upstream_id in incoming.get(node_id, ()):
+            for flow, constant, weight, upstream_id, _ in incoming.get(node_id, ()):
                 rhs[k] += flow * constant
                 if weight == 0:
                     continue

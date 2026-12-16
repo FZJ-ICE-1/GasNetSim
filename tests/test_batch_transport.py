@@ -259,3 +259,31 @@ def test_time_averaged_outflow_conserves_hydrogen_over_reversals():
         heads, comps, ahead = batch_tracking(1.0, v, length, inflow, ahead, heads, comps)
         stored = direction
     assert admitted == pytest.approx(delivered + inventory() - start, rel=1e-9, abs=1e-6)
+
+
+def test_network_hydrogen_balance_includes_pipe_storage():
+    # Hydrogen fills a methane pipe: within a step, what enters the pipe minus
+    # what it delivers is the change of its hydrogen inventory (metres of pipe,
+    # length-weighted) times its standard volume per metre in that step, q / v.
+    # (Between steps q / v changes with the gas and the pressures; a
+    # steady-state model has no line pack to account for that.)
+    network, pipe = _hydrogen_into_methane_pipe()
+    time_step = 600
+
+    def h2_metres():
+        cuts = [0.0] + sorted(pipe.batch_location_history) + [pipe.length]
+        layers = list(reversed(pipe.composition_history)) + [pipe.outflow_composition]
+        return sum((b - a) * x[14] for a, b, x in zip(cuts, cuts[1:], layers))
+
+    # The pipe starts filled with the natural gas of its outlet node, which
+    # holds a trace of hydrogen.
+    before = pipe.length * pipe.outlet.gas_mixture.eos_composition[14]
+    for _ in range(3):
+        network.simulation(tol=1e-8, tracking_method="batch_tracking", time_step=time_step,
+                           batch_outflow="time_averaged", formulation="pressure")
+        after = h2_metres()
+        entered = pipe.flow_rate * time_step * pipe.inlet.gas_mixture.eos_composition[14]
+        delivered = pipe.flow_rate * time_step * pipe.delivered_composition[14]
+        stored = (after - before) * pipe.flow_rate / pipe.flow_velocity
+        assert entered - delivered == pytest.approx(stored, rel=1e-9)
+        before = after
