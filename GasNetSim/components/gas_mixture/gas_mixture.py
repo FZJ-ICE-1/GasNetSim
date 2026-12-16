@@ -57,6 +57,11 @@ class GasMixture:
     JT: float = None
     Cp: float = None
     Cv: float = None
+    # Reference temperatures of the standard-condition properties
+    # (standard_density, *_per_sm3) and of the heating values [degC]. Kept so
+    # that recalculating the mixture (update_gas_mixture) uses the same ones.
+    T_ref_dens_degreeC: float = 0.0
+    T_ref_comb_degreeC: float = 25.0
 
 
 def calculate_gas_mixture(
@@ -151,7 +156,18 @@ def calculate_gas_mixture(
         JT=eos_mixture.JT,
         Cp=eos_mixture.Cp,
         Cv=eos_mixture.Cv,
+        T_ref_dens_degreeC=T_ref_dens_degreeC,
+        T_ref_comb_degreeC=T_ref_comb_degreeC,
     )
+
+
+def reference_temperatures(gas_mixture: GasMixture) -> dict:
+    """Reference-temperature arguments of ``calculate_gas_mixture`` that
+    reproduce those ``gas_mixture`` was calculated with."""
+    return {
+        "T_ref_dens_degreeC": gas_mixture.T_ref_dens_degreeC,
+        "T_ref_comb_degreeC": gas_mixture.T_ref_comb_degreeC,
+    }
 
 
 def _prepare_gerg2008_composition(
@@ -173,13 +189,15 @@ def sync_composition_from_eos(gas_mixture: GasMixture):
 
 
 def update_gas_mixture(gas_mixture: GasMixture):
-    """Recalculate all derived properties in-place from current state."""
+    """Recalculate all derived properties in-place from current state,
+    keeping the mixture's method and reference temperatures."""
     updated = calculate_gas_mixture(
         pressure=gas_mixture.pressure,
         temperature=gas_mixture.temperature,
         composition=gas_mixture.eos_composition,
         method=gas_mixture.method,
         viscosity_method=gas_mixture.viscosity_method,
+        **reference_temperatures(gas_mixture),
     )
     for field in (
         "composition", "eos_composition", "compressibility", "specific_gravity",

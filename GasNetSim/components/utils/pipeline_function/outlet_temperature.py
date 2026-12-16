@@ -24,14 +24,20 @@ def calculate_beta_coefficient(ul, qm, cp, D):
 def calculate_gamma_coefficient(mu_jt, Z, R_specific, f, qm, p_avg, D):
     """
 
+    The Joule-Thomson part of the temperature equation along the pipe,
+    mu_JT dp/dx = -gamma T, with the frictional pressure gradient of an ideal
+    pipe. gamma has the sign of mu_JT: positive where the gas cools as its
+    pressure falls (natural gas, methane at ambient temperature), negative
+    where it warms (hydrogen above its inversion temperature of about 200 K).
+
     :param mu_jt: Joule–Thomson coefficient [K/Pa]
     :param Z: Compressibility factor [-]
-    :param R_specific:
+    :param R_specific: Specific gas constant [J/(kg K)]
     :param f: friction factor [-]
     :param qm: Mass flow rate [kg/s]
     :param p_avg: Average pressure [Pa]
     :param D: Pipeline diameter [m]
-    :return: Gamma coefficient used for the calculation of pipeline outlet temperature
+    :return: Gamma coefficient used for the calculation of pipeline outlet temperature [1/m]
     """
     A = math.pi * (D / 2) ** 2
     return mu_jt * Z * R_specific * f * qm * abs(qm) / (2 * p_avg * D * A**2)
@@ -39,9 +45,16 @@ def calculate_gamma_coefficient(mu_jt, Z, R_specific, f, qm, p_avg, D):
 
 def calculate_pipeline_outlet_temperature(beta, gamma, Ts, L, T1):
     """
+    Solution at x = L of dT/dx = -beta (T - Ts) - gamma T, T(0) = T1:
 
-    :param beta: Beta coefficient used for the calculation of pipeline outlet temperature
-    :param gamma: Gamma coefficient used for the calculation of pipeline outlet temperature
+        T(L) = T1 exp(-k L) + beta Ts (1 - exp(-k L)) / k,   k = beta + gamma.
+
+    k can be zero or negative when gamma < 0 (a gas that warms on expansion,
+    such as hydrogen). (1 - exp(-k L)) / k is evaluated with expm1, and tends
+    to L as k -> 0, so the result is continuous there.
+
+    :param beta: Beta coefficient used for the calculation of pipeline outlet temperature [1/m]
+    :param gamma: Gamma coefficient used for the calculation of pipeline outlet temperature [1/m]
     :param Ts: Surrounding temperature [K]
     :param L: Pipeline length [m]
     :param T1: Temperature at pipeline inlet [K]
@@ -49,13 +62,21 @@ def calculate_pipeline_outlet_temperature(beta, gamma, Ts, L, T1):
     """
     decay_coefficient = beta + gamma
     exponential_term = math.exp(-decay_coefficient * L)
-    return (
-        beta * Ts / decay_coefficient * (1 - exponential_term)
-        + T1 * exponential_term
-    )
+    if decay_coefficient == 0:
+        heating_length = L
+    else:
+        heating_length = -math.expm1(-decay_coefficient * L) / decay_coefficient
+    return beta * Ts * heating_length + T1 * exponential_term
 
 
 def calculate_steady_state_outlet_temperature(beta, gamma, Ts):
+    """Limit of the outlet temperature for a long pipe, beta Ts / (beta + gamma).
+
+    It exists only for beta + gamma > 0; otherwise the temperature does not
+    approach a steady value along the pipe.
+    """
+    if not beta + gamma > 0:
+        raise ValueError("No steady-state temperature: beta + gamma must be positive.")
     return beta * Ts / (beta + gamma)
 
 

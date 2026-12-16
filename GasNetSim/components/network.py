@@ -18,7 +18,12 @@ from scipy.sparse import coo_matrix, csc_matrix, csr_matrix
 from collections import OrderedDict
 
 # from .utils.gas_mixture.heating_value import *
-from .gas_mixture.gas_mixture import calculate_gas_mixture, sync_composition_from_eos, update_gas_mixture
+from .gas_mixture.gas_mixture import (
+    calculate_gas_mixture,
+    reference_temperatures,
+    sync_composition_from_eos,
+    update_gas_mixture,
+)
 from .utils.utils import *
 from .node import *
 from .pipeline import *
@@ -770,6 +775,7 @@ class Network:
                 composition=gas_mixture.eos_composition,
                 method=gas_mixture.method,
                 viscosity_method=gas_mixture.viscosity_method,
+                **reference_temperatures(gas_mixture),
             )
             # self.nodes[node_id].update_gas_mixture()
 
