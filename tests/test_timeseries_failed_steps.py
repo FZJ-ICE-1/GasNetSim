@@ -8,7 +8,8 @@ import pandas as pd
 import GasNetSim as gns
 from GasNetSim.simulation.timeseries import run_time_series
 
-IRISH13 = Path(__file__).resolve().parents[1] / "examples" / "Irish13"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+IRISH13 = EXAMPLES / "Irish13"
 
 
 def test_failed_step_is_flagged_and_not_reused():
@@ -180,3 +181,30 @@ def test_chunked_output_has_one_row_per_time_step(tmp_path):
     np.testing.assert_array_equal(steps, profiles.index.astype(str))  # npz keeps them as text
     rows = sum(np.load(f)["nodal_pressure"].shape[0] for f in results["files"])
     assert rows == len(profiles)
+
+
+def test_energy_profile_is_met_where_hydrogen_arrives(monkeypatch):
+    # Nodes read from file are volumetric. An energy profile must be met with
+    # the gas each node receives, not converted once with the initial gas and
+    # held as a volume (which delivered 73 % of the energy at a node with 40 %
+    # hydrogen).
+    import GasNetSim.simulation.timeseries as ts
+    real = ts.run_snapshot
+    solved = {}
+
+    def keep(network, **kwargs):
+        solved["net"] = real(network=network, **kwargs)
+        return solved["net"]
+
+    monkeypatch.setattr(ts, "run_snapshot", keep)
+    network = gns.create_network_from_folder(EXAMPLES / "Irish13_h2_injections")
+    demand = {i: n.energy_flow for i, n in network.nodes.items()
+              if i not in network.reference_nodes and n.energy_flow and n.energy_flow > 0}
+    results = run_time_series(network, pd.DataFrame([demand]), profile_type="energy",
+                              tracking_method="simple_mixing", save_to_file=False,
+                              log_errors=False, results_to_save=["nodal_pressure"])
+    assert results["converged"] == [True]
+    net = solved["net"]
+    assert max(net.nodes[i].gas_mixture.composition.get("hydrogen", 0.0) for i in demand) > 0.3
+    for i, requested in demand.items():
+        assert net.nodes[i].energy_flow == pytest.approx(requested, rel=1e-9)

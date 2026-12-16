@@ -334,6 +334,9 @@ def run_time_series(
                 work.nodes[i].volumetric_flow = None
                 work.nodes[i].energy_flow = None
             elif i in profiles.columns:  # Only apply profiles to nodes that have profile data
+                # The profile's quantity is the one held during the solve: an
+                # energy demand is re-converted with the gas the node receives.
+                work.nodes[i].flow_type = profile_type
                 if profile_type == "volumetric":
                     work.nodes[i].volumetric_flow = profiles.loc[t][i]
                     work.nodes[i].convert_volumetric_to_energy_flow()
