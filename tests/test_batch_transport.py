@@ -227,3 +227,35 @@ def test_time_averaged_outflow_after_reversal_reads_the_physical_end():
     # After the step the pipe is stored for reverse flow and H2 has left.
     assert pipe.batch_direction == -1
     np.testing.assert_allclose(pipe.outflow_composition, methane)
+
+
+def test_time_averaged_outflow_conserves_hydrogen_over_reversals():
+    # Over random steps with reversals and complete flushes, the hydrogen
+    # admitted equals the hydrogen delivered (time-averaged outflow) plus the
+    # change in pipe inventory, in metres of pipe at constant conditions.
+    from GasNetSim.components.utils.utils import (
+        averaged_batch_outflow,
+        batch_inventory_composition,
+        reorient_batches,
+    )
+
+    rng = np.random.default_rng(7)
+    length = 100.0
+    heads, comps, ahead, stored = [], [], gas(0), None
+
+    def inventory():
+        return length * batch_inventory_composition(length, ahead, heads, comps, stored or 1)[14]
+
+    start, admitted, delivered = inventory(), 0.0, 0.0
+    for _ in range(500):
+        v = float(rng.uniform(-130.0, 130.0))
+        inflow = rng.uniform(0.0, 1.0) * gas(14) + rng.uniform(0.0, 1.0) * gas(0)
+        inflow /= inflow.sum()
+        direction = 1 if v >= 0 else -1
+        if stored is not None and stored != direction:
+            comps, ahead = reorient_batches(comps, ahead, stored, direction)
+        delivered += abs(v) * averaged_batch_outflow(1.0, v, length, inflow, ahead, heads, comps)[14]
+        admitted += abs(v) * inflow[14]
+        heads, comps, ahead = batch_tracking(1.0, v, length, inflow, ahead, heads, comps)
+        stored = direction
+    assert admitted == pytest.approx(delivered + inventory() - start, rel=1e-9, abs=1e-6)
