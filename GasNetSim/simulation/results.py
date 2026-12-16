@@ -71,10 +71,29 @@ def _gerg_composition(node) -> np.ndarray:
     return comp
 
 
-def extract_step(network, key: str, composition_dtype=np.float32):
-    """Values of one result key for the current network state."""
-    nodes = network.nodes.values()
-    pipes = network.pipelines.values() if network.pipelines is not None else []
+def component_ids(network):
+    """Node and pipeline IDs in result-column order (ascending ID)."""
+    node_ids = list(network.nodes)
+    pipeline_ids = list(network.pipelines) if network.pipelines is not None else []
+    return node_ids, pipeline_ids
+
+
+def _id_array(ids) -> np.ndarray:
+    """IDs as a numpy array that np.load reads without pickling."""
+    arr = np.asarray(ids)
+    return arr if arr.dtype != object else np.asarray([str(i) for i in ids])
+
+
+def extract_step(network, key: str, composition_dtype=np.float32, node_ids=None, pipeline_ids=None):
+    """Values of one result key for the current network state, one column per
+    node or pipeline in the order of ``node_ids`` / ``pipeline_ids`` (default:
+    component_ids(network))."""
+    if node_ids is None or pipeline_ids is None:
+        default_nodes, default_pipes = component_ids(network)
+        node_ids = default_nodes if node_ids is None else node_ids
+        pipeline_ids = default_pipes if pipeline_ids is None else pipeline_ids
+    nodes = [network.nodes[i] for i in node_ids]
+    pipes = [network.pipelines[i] for i in pipeline_ids]
     if key == "nodal_pressure":
         return np.array([n.pressure for n in nodes], dtype=float)
     if key == "nodal_HHV_MJ_per_sm3":
@@ -266,13 +285,16 @@ class ResultRecorder:
         self.composition_dtype = composition_dtype
         self._buffer = {k: [] for k in self.keys}
         self._buffer_steps = []
+        # Result columns: one per node / pipeline, by ID.
+        self.node_ids, self.pipeline_ids = component_ids(network)
         self.converged: List[bool] = []
         self.files: List[str] = []
         self._part = 0
 
     def record(self, network, t):
         for key in self.keys:
-            self._buffer[key].append(extract_step(network, key, self.composition_dtype))
+            self._buffer[key].append(extract_step(
+                network, key, self.composition_dtype, self.node_ids, self.pipeline_ids))
         self._after_step(t, True)
 
     def record_failed(self, t):
@@ -301,7 +323,8 @@ class ResultRecorder:
             self.output_filename if self.chunk_steps is None
             else f"{self.output_filename}_part{self._part:04d}"
         )
-        self.files.extend(write_results(self._stacked(), steps, converged, self.output_format, name))
+        self.files.extend(write_results(self._stacked(), steps, converged, self.output_format, name,
+                                        self.node_ids, self.pipeline_ids))
         self._part += 1
         self._buffer = {k: [] for k in self.keys}
         self._buffer_steps = []
@@ -312,7 +335,8 @@ class ResultRecorder:
         Without chunking, the arrays are returned (and written if save_to_file).
         With chunking, the data are in the part files listed under "files".
         """
-        results = {"converged": list(self.converged), "time_steps": list(self.time_steps)}
+        results = {"converged": list(self.converged), "time_steps": list(self.time_steps),
+                   "node_ids": list(self.node_ids), "pipeline_ids": list(self.pipeline_ids)}
         if "nodal_gas_composition" in self.keys:
             results["components"] = list(GERG_COMPONENTS)
         if self.chunk_steps is None:
@@ -329,25 +353,36 @@ class ResultRecorder:
 # Writers
 # ----------------------------------------------------------------------
 
-def _frames(results: Dict, time_steps, converged) -> Dict[str, pd.DataFrame]:
+def _column_ids(ids, n):
+    """Column IDs: the given ones, or 1..n where none are known."""
+    if ids is None:
+        return list(range(1, n + 1))
+    if len(ids) != n:
+        raise ValueError(f"{len(ids)} IDs for {n} result columns.")
+    return list(ids)
+
+
+def _frames(results: Dict, time_steps, converged, node_ids=None, pipeline_ids=None) -> Dict[str, pd.DataFrame]:
+    """One table per key; columns named node_<ID> / pipeline_<ID>."""
     frames = {"Converged": pd.DataFrame({"converged": converged}, index=time_steps)}
     for key, data in results.items():
         if key in RAGGED_KEYS:
+            ids = _column_ids(pipeline_ids, len(data[0])) if data else []
             frames[key.replace("_", " ").title()] = pd.DataFrame(
-                data, index=time_steps,
-                columns=[f"pipeline_{i + 1}" for i in range(len(data[0]))] if data else None,
+                data, index=time_steps, columns=[f"pipeline_{i}" for i in ids] if data else None,
             )
             continue
         arr = np.asarray(data)
         label = "node" if key.startswith("nodal") else "pipeline"
+        ids = _column_ids(node_ids if label == "node" else pipeline_ids, arr.shape[1])
         if arr.ndim == 3:  # composition: step x node x component
-            cols = [f"{label}_{i + 1}:{c}" for i in range(arr.shape[1]) for c in GERG_COMPONENTS]
+            cols = [f"{label}_{i}:{c}" for i in ids for c in GERG_COMPONENTS]
             frames[key.replace("_", " ").title()] = pd.DataFrame(
                 arr.reshape(arr.shape[0], -1), index=time_steps, columns=cols
             )
         else:
             frames[key.replace("_", " ").title()] = pd.DataFrame(
-                arr, index=time_steps, columns=[f"{label}_{i + 1}" for i in range(arr.shape[1])]
+                arr, index=time_steps, columns=[f"{label}_{i}" for i in ids]
             )
     return frames
 
@@ -366,7 +401,10 @@ def _ragged_array(rows) -> np.ndarray:
     return arr
 
 
-def write_results(results: Dict, time_steps, converged, output_format: str, name: str) -> List[str]:
+def write_results(results: Dict, time_steps, converged, output_format: str, name: str,
+                  node_ids=None, pipeline_ids=None) -> List[str]:
+    """Write results; columns are labelled with ``node_ids`` / ``pipeline_ids``
+    (1..n where not given), and npz files store them as arrays."""
     fmt = output_format.lower()
     parent = os.path.dirname(name)
     if parent:
@@ -379,11 +417,13 @@ def write_results(results: Dict, time_steps, converged, output_format: str, name
             time_steps=np.asarray([str(t) for t in time_steps]),
             converged=np.asarray(converged),
             components=np.asarray(GERG_COMPONENTS),
+            **({} if node_ids is None else {"node_ids": _id_array(node_ids)}),
+            **({} if pipeline_ids is None else {"pipeline_ids": _id_array(pipeline_ids)}),
             **arrays,
         )
         return [path]
 
-    frames = _frames(results, time_steps, converged)
+    frames = _frames(results, time_steps, converged, node_ids, pipeline_ids)
     if fmt == "excel":
         path = f"{name}.xlsx"
         with pd.ExcelWriter(path) as writer:

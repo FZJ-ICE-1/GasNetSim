@@ -49,6 +49,9 @@ class GasMixture:
     R_specific: float = None
     HHV_J_per_m3: float = None
     HHV_J_per_sm3: float = None
+    # Superior Wobbe index HHV_J_per_sm3 / sqrt(SG), SG = M / M_air (ideal-gas
+    # relative density, the basis of the ideal-gas standard volume) [J/sm3].
+    WI_J_per_sm3: float = None
     HHV_J_per_kg: float = None
     LHV_J_per_m3: float = None
     LHV_J_per_sm3: float = None
@@ -172,6 +175,7 @@ def calculate_gas_mixture(
         R_specific=eos_mixture.R_specific,
         HHV_J_per_m3=hhv_j_per_m3,
         HHV_J_per_sm3=hhv_j_per_m3 * heating_value_sm3_factor,
+        WI_J_per_sm3=hhv_j_per_m3 * heating_value_sm3_factor / math.sqrt(eos_mixture.SG),
         HHV_J_per_kg=hhv_molar / eos_mixture.MolarMass * 1e3,
         LHV_J_per_m3=lhv_j_per_m3,
         LHV_J_per_sm3=lhv_j_per_m3 * heating_value_sm3_factor,
@@ -280,7 +284,7 @@ def update_gas_mixture(gas_mixture: GasMixture):
         "composition", "eos_composition", "compressibility", "specific_gravity",
         "molar_mass", "density", "standard_density", "joule_thomson_coefficient",
         "viscosity", "heat_capacity_constant_pressure", "R_specific",
-        "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg",
+        "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg", "WI_J_per_sm3",
         "LHV_J_per_m3", "LHV_J_per_sm3", "LHV_J_per_kg",
         "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv", "evaluated_state",
     ):

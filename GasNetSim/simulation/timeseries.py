@@ -391,7 +391,8 @@ def save_time_series_results_to_file(
     """
     data = {k: v for k, v in results.items() if k in VALID_RESULT_KEYS}
     converged = results.get("converged", [True] * len(time_steps))
-    return write_results(data, time_steps, converged, output_format, output_filename)
+    return write_results(data, time_steps, converged, output_format, output_filename,
+                         results.get("node_ids"), results.get("pipeline_ids"))
 
 
 def save_to_excel(dataframes: Dict[str, pd.DataFrame], output_filename: str):
