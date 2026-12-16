@@ -233,18 +233,18 @@ def test_time_averaged_outflow_conserves_hydrogen_over_reversals():
     # Over random steps with reversals and complete flushes, the hydrogen
     # admitted equals the hydrogen delivered (time-averaged outflow) plus the
     # change in pipe inventory, in metres of pipe at constant conditions.
-    from GasNetSim.components.utils.utils import (
-        averaged_batch_outflow,
-        batch_inventory_composition,
-        reorient_batches,
-    )
+    from GasNetSim.components.utils.utils import averaged_batch_outflow, reorient_batches
 
     rng = np.random.default_rng(7)
     length = 100.0
     heads, comps, ahead, stored = [], [], gas(0), None
 
     def inventory():
-        return length * batch_inventory_composition(length, ahead, heads, comps, stored or 1)[14]
+        # Batches lie behind their heads in the stored direction; the gas
+        # ahead fills the rest up to the discharge end.
+        cuts = [0.0] + sorted(heads) + [length]
+        layers = [ahead] + list(reversed(comps)) if stored == -1 else list(reversed(comps)) + [ahead]
+        return sum((b - a) * x[14] for a, b, x in zip(cuts, cuts[1:], layers))
 
     start, admitted, delivered = inventory(), 0.0, 0.0
     for _ in range(500):
