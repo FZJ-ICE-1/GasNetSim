@@ -48,6 +48,23 @@ logger = logging.getLogger(__name__)
 BATCH_OUTFLOW_RULES = ("end_of_step", "time_averaged")
 
 
+def _ordered_by_id(components, strict=False):
+    """A dict of the components in ascending ID (key) order; None stays None.
+
+    With ``strict`` the IDs must be sortable (the simulation numbers nodes by
+    sorted ID). Otherwise components whose IDs cannot be compared keep their
+    order.
+    """
+    if components is None:
+        return None
+    try:
+        return dict(sorted(components.items(), key=lambda item: item[0]))
+    except TypeError:
+        if strict:
+            raise
+        return dict(components)
+
+
 class Network:
     """
     Network class
@@ -73,12 +90,19 @@ class Network:
         :param nodes:
         :param pipelines:
         """
-        self.nodes = nodes
-        self.pipelines = pipelines
-        self.compressors = compressors
-        self.resistances = resistances
-        self.linear_resistances = linear_resistances
-        self.shortpipes = shortpipes
+        # Nodes are numbered in the simulation by ascending ID (see
+        # _create_index_mappings), and vectors over nodes are built by iterating
+        # over self.nodes. Store the nodes in that order, so that iteration order
+        # and simulation index agree whatever order the caller used; otherwise
+        # data of different nodes is exchanged. Connections are numbered in
+        # iteration order, so their order only affects the numbering; they are
+        # sorted too, so that results do not depend on the input order at all.
+        self.nodes = _ordered_by_id(nodes, strict=True)
+        self.pipelines = _ordered_by_id(pipelines)
+        self.compressors = _ordered_by_id(compressors)
+        self.resistances = _ordered_by_id(resistances)
+        self.linear_resistances = _ordered_by_id(linear_resistances)
+        self.shortpipes = _ordered_by_id(shortpipes)
         
         # Create index mapping for all components
         self._create_index_mappings()
