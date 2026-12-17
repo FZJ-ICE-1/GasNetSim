@@ -79,8 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gas entering and leaving within the step), and the node compositions are
   solved per strongly connected component of the connections with `w > 0`.
   A hydraulic loop is a simultaneous system only where gas circulates within
-  the step. Results without loops are unchanged (German network, 6 h: H2
-  within 5e-11); a step costs about 10 % more time.
+  the step. Gas circulating without any feed keeps its start-of-step gas
+  (its equations leave the composition open; round-off can hide the
+  singularity from the linear solver, which returned zero compositions), and
+  a solution that is not a valid mixture raises `ValueError`. Results without
+  loops are unchanged (German network, 6 h: H2 within 5e-11); a step costs
+  about 10 % more time.
 - Idle dead ends (junctions without demand or supply at the end of a pipe,
   and branches of them) are taken out of the Newton system of the pressure
   formulation: their pipe flows are set to zero and their pressures follow

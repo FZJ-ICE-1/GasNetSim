@@ -410,18 +410,22 @@ class CompositionTracker:
                 else:
                     rhs[k] += flow * weight * gas[upstream_id]
 
-        if n == 1:
+        # In a closed component all inflows are internal and fully
+        # coupled. No supply, upstream feed or retained inventory contributes
+        # to rhs. For valid nonnegative mixtures this is exactly rhs == 0.
+        # The nullspace consists of constant compositions. Project the start
+        # state onto it directly, even if roundoff gives a nonzero LU pivot.
+        if (n > 1 or matrix[0, 0] == 0) and not np.any(rhs):
+            start = np.asarray([self._start_compositions[m] for m in members], dtype=float)
+            solution = np.broadcast_to(start.mean(axis=0), rhs.shape)
+        elif n == 1:
             solution = rhs / matrix[0, 0]
         else:
-            try:
-                solution = np.linalg.solve(matrix, rhs)
-            except np.linalg.LinAlgError:
-                # Gas circulating without any feed (no supply, no draw): its
-                # composition is not determined by the flows. Keep the gas of
-                # the start of the solve where the equations leave it free.
-                start = np.array([self._start_compositions[m] for m in members], dtype=float)
-                correction = np.linalg.lstsq(matrix, rhs - matrix @ start, rcond=None)[0]
-                solution = start + correction
+            solution = np.linalg.solve(matrix, rhs)
+        if n > 1 and (not np.isfinite(solution).all()
+                      or np.min(solution) < -1e-10
+                      or np.max(np.abs(solution.sum(axis=1) - 1.0)) > 1e-8):
+            raise ValueError(f"Invalid mixing solution for junctions {members}")
         for node_id, k in local.items():
             gas[node_id] = solution[k]
 
