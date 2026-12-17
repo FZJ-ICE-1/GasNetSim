@@ -277,6 +277,17 @@ def run_time_series(
         raise ValueError("Profiles data is empty. Please provide valid profile data.")
     if profile_type not in ("volumetric", "energy"):
         raise ValueError(f"Unknown profile type {profile_type}!")
+    # pandas reads CSV headers as strings. Give exact IDs priority and
+    # accept the canonical string spelling of an integer ID as a fallback.
+    csv_ids = {str(i): i for i in network.nodes if isinstance(i, (int, np.integer))}
+    columns = [c if c in network.nodes else csv_ids.get(c, c) for c in profiles.columns]
+    seen = set()
+    for col in columns:
+        if col in network.nodes and col in seen:
+            raise ValueError(f"Multiple profile columns for node {col!r}.")
+        seen.add(col)
+    profiles = profiles.set_axis(columns, axis="columns")
+
     # Configuration errors are raised here, not recorded as failed time steps.
     check_time_series_options(
         network,
