@@ -20,6 +20,7 @@ from ..components.network import Network, check_simulation_options
 from .results import (
     ResultRecorder,
     check_result_configuration,
+    component_ids,
     extract_step,
     failed_step,
     steps_per_chunk,
@@ -414,25 +415,48 @@ def validate_results_to_save(results_to_save):
         )
 
 
-def save_failed_time_step(network, results, results_to_save):
-    """Append a NaN placeholder (None for per-pipe lists) for a failed time step."""
-    for key in results_to_save:
-        results[key].append(failed_step(network, key))
+def _append_result_step(network, results, results_to_save, *, converged):
+    """Keep the per-step helpers aligned with ResultRecorder's ID and status metadata."""
+    # Callers may pass results.keys(), a live view that includes our
+    # metadata from the second step onward.
+    metadata = {"node_ids", "pipeline_ids", "converged"}
+    keys = [k for k in results_to_save if k not in metadata or k not in results]
+    validate_results_to_save(keys)
+    node_ids, pipeline_ids = component_ids(network)
+    for name, ids in (("node_ids", node_ids), ("pipeline_ids", pipeline_ids)):
+        if name in results and list(results[name]) != ids:
+            raise ValueError(f"{name} changed while recording time-series results.")
+
+    # Old callers may already have successful rows without explicit flags.
+    count = len(results[keys[0]]) if keys else len(results.get("converged", []))
+    if any(len(results[key]) != count for key in keys):
+        raise ValueError("Inconsistent row counts in time-series results.")
+    if "converged" in results and len(results["converged"]) != count:
+        raise ValueError("Expected one convergence flag per recorded time step.")
+
+    extract = extract_step if converged else failed_step
+    row = {key: extract(network, key) for key in keys}
+    results.setdefault("node_ids", node_ids)
+    results.setdefault("pipeline_ids", pipeline_ids)
+    if "converged" not in results:
+        results["converged"] = [True] * count
+    for key, values in row.items():
+        results[key].append(values)
+    results["converged"].append(converged)
     return results
+
+
+def save_failed_time_step(network, results, results_to_save):
+    """Append placeholders, component IDs and a False convergence flag."""
+    return _append_result_step(network, results, results_to_save, converged=False)
 
 
 def save_time_series_results(network, results, results_to_save):
+    """Append one successful step and maintain node_ids, pipeline_ids and converged.
+
+    The result dictionary also holds metadata alongside the lists of values.
     """
-    Append the values of each key for the current network state to ``results``.
-    :param network: The network object after simulation for the current time step.
-    :param results: Dictionary to store results for all time steps (lists).
-    :param results_to_save: List of result keys to save (e.g., 'nodal_pressure', 'pipeline_flowrate').
-    :return: Updated results dictionary.
-    """
-    validate_results_to_save(results_to_save)
-    for key in results_to_save:
-        results[key].append(extract_step(network, key))
-    return results
+    return _append_result_step(network, results, results_to_save, converged=True)
 
 
 def save_time_series_results_to_file(

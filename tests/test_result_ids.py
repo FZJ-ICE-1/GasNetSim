@@ -139,3 +139,51 @@ def test_written_columns_carry_the_ids(tmp_path, output_format, chunk):
         pressure = {int(c.split("_")[1]): v for c, v in pressure_df.iloc[-1].items()}
     assert pressure[1] == pytest.approx(70 * bar)
     assert pressure[10] < pressure[5] < pressure[1]
+
+
+def _manual_export(tmp_path, fail_first):
+    network = sparse_network()
+    keys = ["nodal_pressure", "pipeline_flowrate"]
+    rows = {key: [] for key in keys}
+    if fail_first:
+        gns.save_failed_time_step(network, rows, keys)
+    gns.save_time_series_results(network, rows, keys)
+    gns.save_time_series_results_to_file(
+        rows, list(range(1 + int(fail_first))), output_format="csv",
+        output_filename=str(tmp_path))
+    return rows
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_manual_writer_preserves_sparse_ids(tmp_path, fail_first):
+    _manual_export(tmp_path, fail_first)
+    for name, prefix, ids in [("Nodal Pressure", "node", NODE_IDS),
+                              ("Pipeline Flowrate", "pipeline", PIPE_IDS)]:
+        df = pd.read_csv(tmp_path / f"{name}.csv", index_col=0)
+        assert list(df.columns) == [f"{prefix}_{i}" for i in ids]
+
+
+def test_manual_writer_marks_failures(tmp_path):
+    _manual_export(tmp_path, True)
+    flags = pd.read_csv(tmp_path / "Converged.csv", index_col=0)
+    assert flags["converged"].tolist() == [False, True]
+
+
+def test_manual_writer_rejects_changed_column_ids():
+    network = sparse_network()
+    rows = {"nodal_pressure": []}
+    gns.save_time_series_results(network, rows, ["nodal_pressure"])
+    network.nodes[17] = network.nodes.pop(10)
+    with pytest.raises(ValueError, match="node_ids"):
+        gns.save_time_series_results(network, rows, ["nodal_pressure"])
+    assert len(rows["nodal_pressure"]) == 1
+
+
+def test_manual_writer_can_reuse_keys_view():
+    network = sparse_network()
+    rows = {"nodal_pressure": []}
+    keys = rows.keys()
+    gns.save_time_series_results(network, rows, keys)
+    gns.save_failed_time_step(network, rows, keys)
+    assert rows["converged"] == [True, False]
+    assert len(rows["nodal_pressure"]) == 2
