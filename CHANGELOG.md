@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add an optional `staggered` coupling strategy for composition-sensitive cases (`coupling_strategy="staggered"`)
 
 ### Fixed
+- A fresh install could not import pyarrow: GasNetSim requires NumPy below 2, but pyarrow 26 and later need NumPy 2 (without declaring it), so Parquet input and output failed with `ImportError: pyarrow requires NumPy 2.0 or newer`. pyarrow is now limited to `<26` until GasNetSim supports NumPy 2.
 - Batch tracking admitted the gas entering a pipe during a time step with zero
   length, so each pipe delayed a change in composition by one time step. The
   admitted gas now fills the distance it travels in the step.
