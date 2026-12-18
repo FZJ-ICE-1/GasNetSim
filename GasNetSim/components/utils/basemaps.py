@@ -224,40 +224,76 @@ def is_carto_basemap(source):
     return host == "basemaps.cartocdn.com" or host.endswith(".basemaps.cartocdn.com")
 
 
+_TOKEN_PLACEHOLDER = "<insert your"
+
+
+def _template_field(value):
+    """Name of an xyzservices URL placeholder such as "{apikey}", else None."""
+    if len(value) > 2 and value[0] == "{" and value[-1] == "}":
+        return value[1:-1]
+    return None
+
+
+def _existing_carto_key(source, query):
+    """The key a CARTO URL or provider already carries, or "" if it has none.
+
+    xyzservices 2026.9 and later write CARTO URLs as ``...?key={apikey}`` with
+    an ``apikey`` field holding "<insert your API key here>" until it is
+    filled; earlier versions have no key parameter at all.
+    """
+    for name, value in query:
+        if name != "key" or not value:
+            continue
+        field = _template_field(value)
+        if field is None:
+            return value
+        filled = source.get(field, "") if not isinstance(source, str) else ""
+        if isinstance(filled, str) and filled.strip() and _TOKEN_PLACEHOLDER not in filled:
+            return filled
+    return ""
+
+
 def configure_carto_basemap(source, api_key=None):
     """Add the CARTO API key to a CARTO provider or URL; leave other sources unchanged.
 
-    Read CARTO_API_KEY when no explicit key is supplied. Existing keyed URLs
-    remain usable. The shared xyzservices provider catalog is never modified.
-    A key is only attached to, or kept in, an HTTPS URL: any other scheme
-    raises ValueError, so that the key is never sent in plain text. Without a
-    key, CartoKeyError (a ValueError) explains how to set one. Key validity is
-    checked by the tile service when tiles are requested, not here.
+    Read CARTO_API_KEY when no explicit key is supplied. Existing keys remain
+    usable: a keyed URL, or a provider whose ``apikey`` field is filled. The
+    shared xyzservices provider catalog is never modified. A key is only
+    attached to, or kept in, an HTTPS URL: any other scheme raises ValueError,
+    so that the key is never sent in plain text. Without a key, CartoKeyError
+    (a ValueError) explains how to set one. Key validity is checked by the
+    tile service when tiles are requested, not here.
     """
     if not is_carto_basemap(source):
         return source
     url = source if isinstance(source, str) else source.get("url", "")
     parts = urlsplit(url)
     query = parse_qsl(parts.query, keep_blank_values=True)
-    has_key = any(name == "key" and value for name, value in query)
-    key = api_key if api_key is not None else ("" if has_key else os.environ.get("CARTO_API_KEY", ""))
+    existing = _existing_carto_key(source, query)
+    key = api_key if api_key is not None else ("" if existing else os.environ.get("CARTO_API_KEY", ""))
     key = key.strip()
 
-    if (key or has_key) and parts.scheme != "https":
+    if (key or existing) and parts.scheme != "https":
         raise ValueError("CARTO keys are only sent over HTTPS; use an https:// tile URL.")
     if not key:
-        if has_key:
+        if existing:
             return source
         raise CartoKeyError(
             "CARTO_API_KEY is missing or empty. Set it in your application environment "
             "or pass api_key= to get_carto_basemap()."
         )
+    # Put the key itself, URL-encoded, into the query, replacing any key
+    # parameter or placeholder, and drop the placeholder's field.
+    fields = [_template_field(value) for name, value in query if name == "key"]
     query = [(name, value) for name, value in query if name != "key"]
     query.append(("key", key))
     url = urlunsplit(parts._replace(query=urlencode(query)))
     if isinstance(source, str):
         return url
     result = source.copy()
+    for field in fields:
+        if field is not None:
+            result.pop(field, None)
     result["url"] = url
     return result
 
