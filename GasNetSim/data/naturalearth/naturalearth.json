@@ -1,0 +1,23 @@
+{
+  "description": "Natural Earth 1:50m countries and lakes, packaged for offline map backgrounds.",
+  "license": "Public domain, see https://www.naturalearthdata.com/about/terms-of-use/",
+  "file": "ne_50m.gpkg",
+  "sha256": "25b7412afb906c4fe801c3ee8d397f71fce04da5b92b4594181ab503daf800da",
+  "built_with": "GDAL 3.11.4",
+  "layers": {
+    "country": {
+      "dataset": "ne_50m_admin_0_countries",
+      "version": "5.1.1",
+      "url": "https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_countries.zip",
+      "sha256": "5fed433373581fa648920435f937d95f2d3c0200e067409c6478dcdf1b853139",
+      "features": 242
+    },
+    "lake": {
+      "dataset": "ne_50m_lakes",
+      "version": "5.0.0",
+      "url": "https://naciscdn.org/naturalearth/50m/physical/ne_50m_lakes.zip",
+      "sha256": "f28d42c286d96b57a17aac2cbeb432f8c65532c20063495711fbc64e24666df3",
+      "features": 412
+    }
+  }
+}

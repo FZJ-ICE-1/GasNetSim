@@ -80,7 +80,7 @@ except Exception as e:
     print(f"   Cartopy backend failed: {e}")
 
 
-print("4. Auto backend with default margins and styling")
+print("4. Auto backend: your shapefile if it exists, otherwise the offline Natural Earth background")
 fig4, ax4 = plot_network_pipeline_flow_results(
     network, 
     backend="auto",

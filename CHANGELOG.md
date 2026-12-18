@@ -10,8 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Add modular `Problem`/`Solver` interfaces for simulation internals
 - Add an optional `staggered` coupling strategy for composition-sensitive cases (`coupling_strategy="staggered"`)
+- Network maps use an offline Natural Earth background by default (issue #5). `plot_network_pipeline_flow_results(backend="auto")` previously downloaded CARTO or OpenStreetMap tiles, and CARTO now requires an API key; it now uses your shapefile if `shapefile_path` exists and otherwise the new `"naturalearth"` backend, and never requests online tiles. GasNetSim includes Natural Earth 1:50m countries (5.1.1) and lakes (5.0.0) as `GasNetSim/data/naturalearth/ne_50m.gpkg` (public domain, 2.2 MB), with sources and checksums in `naturalearth.json` and a rebuild script in `tools/`. The `"cartopy"` backend draws the same data instead of `cartopy.feature`, which downloads on first use. Change the colours with `basemap_style`. See `docs/basemaps.md`.
+- `backend="contextily"` still downloads tiles: CARTO Positron when `CARTO_API_KEY` is set, otherwise OpenStreetMap, or the source given as `basemap_provider`. CARTO sources receive the key (`get_carto_basemap`, `configure_carto_basemap`), only over HTTPS; tile failures warn without URLs or keys, and the plot no longer prints the provider URL.
+- Unavailable backends (Cartopy, Contextily, a missing shapefile) fall back to `"naturalearth"` instead of `"basic"`, keeping the other plot options; an unknown `backend` raises `ValueError`.
 
 ### Fixed
+- `plot_network_pipeline_flow_results(backend="cartopy")` with a `cartopy_projection` other than PlateCarree did not draw the pipelines: their longitude/latitude coordinates were read as projection coordinates.
 - Batch tracking admitted the gas entering a pipe during a time step with zero
   length, so each pipe delayed a change in composition by one time step. The
   admitted gas now fills the distance it travels in the step.

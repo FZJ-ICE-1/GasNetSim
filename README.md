@@ -40,6 +40,12 @@ For development (includes testing tools, Cantera, and Jupyter):
 uv sync --group dev
 ```
 
+## Map backgrounds
+
+Network plots use a packaged Natural Earth background by default, so they
+work offline and need no API key. Online tiles (OpenStreetMap, CARTO) and
+your own GIS data are optional; see [Map backgrounds](docs/basemaps.md).
+
 ## License
 
 The project is released under the terms of the [MPL 2.0](https://mozilla.org/MPL/2.0/).
