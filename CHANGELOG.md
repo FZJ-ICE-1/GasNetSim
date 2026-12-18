@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support NumPy 2: the requirement is `numpy>=1.19.2,<3` (was `<2`), and the lock file resolves NumPy 2 (2.0.2 on Python 3.9, 2.2.6 on 3.10, 2.3.5 on 3.11 and 3.12). NumPy 1 remains supported and tested in CI (`test:numpy1`), as does an installation with the newest allowed dependencies (`test:fresh-install`). pyarrow stays `<26` for NumPy 1 users.
 
 ### Fixed
+- Excel exports named two worksheets beyond Excel's 31-character limit: "Pipeline Batch Hydrogen Fraction" (32) and "Pipeline Outflow Hydrogen Fraction" (34). openpyxl only warned, and Excel may report the workbook as damaged; with XlsxWriter installed, the export failed with `InvalidWorksheetName`. These worksheets are now "Pipeline Batch H2 Fraction" and "Pipeline Outflow H2 Fraction", in `run_time_series`, `save_time_series_results_to_file` and `save_to_excel`. Result keys, CSV file names and other formats are unchanged.
 - With NumPy 2, CSV and Excel exports of `pipeline_batch_locations` and `pipeline_batch_hydrogen_fraction` wrote cells such as `[np.float64(42.39)]`, because NumPy 2 includes the type in the scalar repr (NEP 51). The cells now hold plain lists such as `[42.39]`, as with NumPy 1, and float32 values keep their short form (`0.1`, not `0.10000000149011612`). In-memory results and NPZ/Parquet output are unchanged.
 - A fresh install could not import pyarrow: GasNetSim requires NumPy below 2, but pyarrow 26 and later need NumPy 2 (without declaring it), so Parquet input and output failed with `ImportError: pyarrow requires NumPy 2.0 or newer`. pyarrow is now limited to `<26` until GasNetSim supports NumPy 2.
 - `plot_network_pipeline_flow_results(backend="cartopy")` with a `cartopy_projection` other than PlateCarree did not draw the pipelines: their longitude/latitude coordinates were read as projection coordinates. With projected input coordinates (`crs` other than 4326) it failed (`Axis limits cannot be NaN or Inf`); they are now converted to longitude/latitude.
@@ -116,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is 2 instead of 5, peak 27 % instead of 67 %).
 
 ### Upgrading
+- Excel workbooks name the pipeline hydrogen-fraction worksheets "Pipeline Batch H2 Fraction" and "Pipeline Outflow H2 Fraction"; read them with these names (`pd.read_excel(path, sheet_name=...)`).
 - Batch-tracking results change (arrival times, threshold crossings, retained inventory). Code calling `batch_tracking()` directly must keep the returned gas ahead of the front and pass the last nonzero storage direction as `previous_direction`; snapshots of the batch state are made with `snapshot_batch_state()`.
 - Results of earlier versions are not reproduced by any option: standard conditions, compressibility, Reynolds number, viscosity, composition tracking, the zero-flow smoothing, `R_specific` and the pipe outlet temperature changed (see *Fixed*).
 - `network.nodes` (and the component dictionaries) are in ascending ID order, whatever order they were given in.

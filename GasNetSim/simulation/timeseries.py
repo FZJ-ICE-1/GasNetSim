@@ -24,6 +24,7 @@ from .results import (
     extract_step,
     failed_step,
     steps_per_chunk,
+    write_excel_frames,
     write_results,
 )
 from ..components.utils.utils import plot_network_demand_distribution
@@ -476,9 +477,7 @@ def save_time_series_results_to_file(
 
 
 def save_to_excel(dataframes: Dict[str, pd.DataFrame], output_filename: str):
-    with pd.ExcelWriter(f"{output_filename}.xlsx") as writer:
-        for sheet_name, df in dataframes.items():
-            df.to_excel(writer, sheet_name=sheet_name)
+    write_excel_frames(dataframes, f"{output_filename}.xlsx")
     print(f"Results saved to {output_filename}.xlsx")
 
 

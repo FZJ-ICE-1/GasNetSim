@@ -412,6 +412,24 @@ def _ragged_array(rows) -> np.ndarray:
     return arr
 
 
+# Excel limits worksheet names to 31 characters. Keep the public result keys
+# and filenames for the other formats unchanged.
+_EXCEL_SHEET_NAMES = {
+    "Pipeline Batch Hydrogen Fraction": "Pipeline Batch H2 Fraction",
+    "Pipeline Outflow Hydrogen Fraction": "Pipeline Outflow H2 Fraction",
+}
+
+
+def write_excel_frames(frames, path):
+    """Write an Excel workbook, checking aliases before opening the file."""
+    sheets = [_EXCEL_SHEET_NAMES.get(name, name) for name in frames]
+    if len({name.casefold() for name in sheets}) != len(sheets):
+        raise ValueError("Duplicate Excel worksheet names after applying hydrogen aliases.")
+    with pd.ExcelWriter(path) as writer:
+        for name, df in zip(sheets, frames.values()):
+            df.to_excel(writer, sheet_name=name)
+
+
 def write_results(results: Dict, time_steps, converged, output_format: str, name: str,
                   node_ids=None, pipeline_ids=None) -> List[str]:
     """Write results; columns are labelled with ``node_ids`` / ``pipeline_ids``
@@ -438,9 +456,7 @@ def write_results(results: Dict, time_steps, converged, output_format: str, name
                      text_batches=fmt in ("csv", "excel"))
     if fmt == "excel":
         path = f"{name}.xlsx"
-        with pd.ExcelWriter(path) as writer:
-            for sheet, df in frames.items():
-                df.to_excel(writer, sheet_name=sheet)  # full names, as before (openpyxl only warns above 31 characters)
+        write_excel_frames(frames, path)
         return [path]
     if fmt == "hdf5":
         path = f"{name}.h5"
