@@ -16,7 +16,7 @@ no account or API key, and gives the same figure on every run.
 | `"naturalearth"` | Packaged Natural Earth 1:50m land, country borders and lakes | Never |
 | `"shapefile"` | Your own GIS data from `shapefile_path` | Never |
 | `"cartopy"` | Packaged Natural Earth in a Cartopy map projection, with grid labels | Never |
-| `"contextily"` | Online raster tiles: OpenStreetMap, or CARTO with an API key | Yes |
+| `"contextily"` | Online raster tiles: a provider you choose, such as OpenStreetMap, or CARTO with an API key | Yes |
 | `"basic"` | No background | Never |
 
 `"auto"` never requests online tiles. Choose `"contextily"` explicitly when
@@ -91,7 +91,9 @@ packaged file byte for byte.
 
 `backend="cartopy"` draws the same packaged data on a Cartopy map, in any
 projection, with latitude and longitude grid labels. It does not use
-`cartopy.feature`, which downloads Natural Earth on first use. Cartopy is
+`cartopy.feature`, which downloads Natural Earth on first use. Pipeline
+coordinates in a projected system (`crs`) are converted to longitude and
+latitude first. Cartopy is
 installed with GasNetSim on Python 3.10 and later; without it, the plot falls
 back to `"naturalearth"` with a warning.
 
@@ -118,9 +120,15 @@ when it exists; if it does not, the plot warns and uses Natural Earth.
 
 ## Online tiles (optional)
 
-`backend="contextily"` downloads raster tiles for the map extent. Without
-further configuration it uses OpenStreetMap; with a CARTO API key it uses
-CARTO Positron. Choose another source with `basemap_provider`:
+`backend="contextily"` downloads raster tiles for the map extent from one
+tile service, requested once:
+
+- the source passed as `basemap_provider`, for example OpenStreetMap;
+- otherwise CARTO Positron, if `CARTO_API_KEY` is set (see below).
+
+Without either, or if the tiles cannot be loaded, the plot warns and draws
+the Natural Earth background instead. It never falls back to another online
+service.
 
 ```python
 import contextily as ctx
@@ -130,12 +138,28 @@ fig, ax = plot_network_pipeline_flow_results(
 )
 ```
 
-If the tiles cannot be loaded, the plot warns and falls back to OpenStreetMap,
-then to no background. Keep the provider's attribution visible.
+Tile requests identify GasNetSim with the User-Agent
+`GasNetSim/<version> (+https://jugit.fz-juelich.de/iek-10/public/simulation/gasnetsim)`
+instead of Contextily's random one. Tiles from services that need no key are
+cached on disk, so that a figure drawn again does not download them again:
+
+| Platform | Cache directory |
+|---|---|
+| macOS | `~/Library/Caches/GasNetSim/tiles` |
+| Linux | `$XDG_CACHE_HOME/gasnetsim/tiles`, or `~/.cache/gasnetsim/tiles` |
+| Windows | `%LOCALAPPDATA%\GasNetSim\Cache\tiles` |
+
+Set `GASNETSIM_TILE_CACHE` to use another directory, and delete it to clear
+the cache. CARTO tiles are not cached on disk beyond the Python session,
+because the cache index records the tile URLs, which contain the key.
+GasNetSim sets Contextily's User-Agent and cache directory only while it
+downloads, and restores them afterwards.
+
+Keep the provider's attribution visible; Contextily adds it to the map.
 OpenStreetMap's public tiles are subject to its
 [tile usage policy](https://operations.osmfoundation.org/policies/tiles/),
-which rules out bulk or automated downloading; use the Natural Earth
-background for batch figure generation.
+which rules out bulk downloading and heavy automated use. Use the Natural
+Earth background for batch figure generation and on HPC systems.
 
 ### CARTO API key
 
@@ -175,7 +199,9 @@ m = folium.Map(location=[53.5, -7.5], zoom_start=6, tiles=get_carto_basemap())
 ```
 
 `get_carto_basemap(api_key=...)` takes the key directly, for applications
-using a secret manager; do not hardcode it.
+using a secret manager; do not hardcode it. Without a key,
+`get_carto_basemap` raises `CartoKeyError` (a `ValueError`); in a plot, a
+CARTO source without a key gives a warning and the Natural Earth background.
 
 How the key is protected:
 
@@ -183,6 +209,7 @@ How the key is protected:
   other providers.
 - It is only sent over HTTPS. A CARTO URL with any other scheme raises
   `ValueError` instead of sending the key in plain text.
+- It is not written to the persistent tile cache.
 - GasNetSim does not print provider URLs, and its warnings about failed tile
   requests (HTTP 401/403: rejected key; 429: usage limit; others: connection)
   contain neither URLs nor keys. Third-party request logging and uncaught
@@ -191,6 +218,3 @@ How the key is protected:
   it. Interactive HTML maps (Folium) contain the tile URL and key, so that
   the browser can load tiles; use a separate, restricted key for maps you
   share. Static PNG and PDF figures contain only the rendered tiles.
-
-If a CARTO source is requested without a key, GasNetSim warns with setup
-instructions and uses OpenStreetMap.

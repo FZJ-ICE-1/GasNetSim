@@ -21,16 +21,17 @@ import matplotlib
 from matplotlib.collections import PatchCollection
 import warnings
 
-from pyproj import CRS
+from pyproj import CRS, Transformer
 
 from .basemaps import (
     BasemapWarning,
+    CartoKeyError,
     add_naturalearth_background,
     add_naturalearth_to_cartopy,
     configure_carto_basemap,
     default_tile_provider,
-    is_carto_basemap,
-    warn_carto_failure,
+    tile_request_settings,
+    warn_tile_failure,
 )
 
 # Optional imports for different backends
@@ -105,9 +106,11 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
     shapefile_path : Path, optional
         Path to shapefile for background (required for "shapefile" backend)
     basemap_provider : str or xyzservices.TileProvider, optional
-        Tile source of the "contextily" backend. Defaults to CARTO Positron
-        when CARTO_API_KEY is set, otherwise OpenStreetMap. CARTO sources
-        receive CARTO_API_KEY, over HTTPS only.
+        Tile source of the "contextily" backend, e.g.
+        contextily.providers.OpenStreetMap.Mapnik. Defaults to CARTO Positron
+        when CARTO_API_KEY is set. CARTO sources receive CARTO_API_KEY, over
+        HTTPS only. Without a source, or if its tiles cannot be loaded, the
+        Natural Earth background is drawn instead.
     crs : int, default 4326
         Coordinate reference system EPSG code
     cartopy_projection : cartopy.crs projection, optional
@@ -183,13 +186,20 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
         linewidth = max(abs(flow_rate) * line_width_scale / 10, min_line_width)
         linewidths.append(linewidth)
     
+    # Cartopy places longitude/latitude in its projection: convert projected input.
+    extent_crs = crs
+    if backend == "cartopy" and not CRS.from_user_input(crs).equals(CRS.from_epsg(4326)):
+        to_lonlat = Transformer.from_crs(crs, 4326, always_xy=True).transform
+        lines = [np.column_stack(to_lonlat(line[:, 0], line[:, 1])) for line in lines]
+        extent_crs = 4326
+
     # Map extent: pipeline coordinates with a configurable margin
     all_coords = np.concatenate(lines)
     x_min, y_min = all_coords.min(axis=0)
     x_max, y_max = all_coords.max(axis=0)
     x_span, y_span = x_max - x_min, y_max - y_min
     if x_span == 0 and y_span == 0:  # a single location: 1 degree or 100 km wide
-        x_margin = y_margin = 0.5 if CRS.from_user_input(crs).is_geographic else 50e3
+        x_margin = y_margin = 0.5 if CRS.from_user_input(extent_crs).is_geographic else 50e3
     else:  # a straight north-south or east-west network: as wide as it is long
         x_margin = margin_factor * (x_span or y_span)
         y_margin = margin_factor * (y_span or x_span)
@@ -241,33 +251,36 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
             ax.set_xlim(bounds[0] - x_margin, bounds[2] + x_margin)
             ax.set_ylim(bounds[1] - y_margin, bounds[3] + y_margin)
             
-            # Authenticate CARTO without modifying shared providers or logging URLs.
-            if basemap_provider is not None:
-                primary_provider = configure_carto_basemap(basemap_provider)
-            else:
-                primary_provider = default_tile_provider()
-            basemap_providers = [primary_provider]
-
-            # Use the attributed provider once, rather than retrying OSM subdomains.
-            if primary_provider != ctx.providers.OpenStreetMap.Mapnik:
-                basemap_providers.append(ctx.providers.OpenStreetMap.Mapnik)
+            # One tile source, requested once. CARTO gets its key without
+            # modifying shared providers or logging URLs. Any failure falls back
+            # to the packaged Natural Earth background, never to another service.
+            provider = None
+            fallback = "Using the Natural Earth background instead."
+            try:
+                if basemap_provider is not None:
+                    provider = configure_carto_basemap(basemap_provider)
+                else:
+                    provider = default_tile_provider()
+                    if provider is None:
+                        warnings.warn(
+                            "No tile source configured: set CARTO_API_KEY, or pass basemap_provider "
+                            "(e.g. contextily.providers.OpenStreetMap.Mapnik). " + fallback,
+                            BasemapWarning)
+            except CartoKeyError as error:
+                warnings.warn(f"{error} {fallback}", BasemapWarning)
 
             basemap_loaded = False
-            for provider in basemap_providers:
+            if provider is not None:
                 try:
-                    ctx.add_basemap(ax, crs=gdf_points.crs, source=provider, alpha=0.7)
+                    with tile_request_settings(provider):
+                        ctx.add_basemap(ax, crs=gdf_points.crs, source=provider, alpha=0.7)
                     basemap_loaded = True
-                    break
                 except Exception as error:
-                    if is_carto_basemap(provider):
-                        warn_carto_failure(error)
-                    continue  # Try next provider
+                    warn_tile_failure(provider, error)
 
             if not basemap_loaded:
-                warnings.warn("Map tiles could not be loaded; plotting without a background. "
-                              'backend="naturalearth" works offline.', BasemapWarning)
-                # Don't change backend to basic, just continue without background
-                ax.set_facecolor('lightblue')  # Use a light background color
+                add_naturalearth_background(ax, (*ax.get_xlim(), *ax.get_ylim()), crs=3857,
+                                            style=basemap_style)
         else:
             backend = "basic"
     

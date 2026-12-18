@@ -24,6 +24,7 @@ from GasNetSim.components.utils import plot_functions
 from GasNetSim.components.utils.basemaps import (
     NATURAL_EARTH_STYLE,
     BasemapWarning,
+    CartoKeyError,
     configure_carto_basemap,
     get_carto_basemap,
     load_naturalearth,
@@ -191,6 +192,25 @@ def test_cartopy_uses_packaged_data(offline, tmp_path):
 
 
 @pytest.mark.skipif(not plot_functions.CARTOPY_AVAILABLE, reason="Cartopy not installed")
+def test_cartopy_with_projected_coordinates(offline, tmp_path):
+    from pyproj import Transformer
+
+    to_3035 = Transformer.from_crs(4326, 3035, always_xy=True).transform
+    network = _network(*[(to_3035(*a), to_3035(*b)) for (a, b) in
+                         [((-8.5, 52.0), (-6.3, 53.3)), ((-6.3, 53.3), (-3.5, 54.0))]])
+    color = "#C0392B"
+    fig, ax = plot_functions.plot_network_pipeline_flow_results(
+        network, backend="cartopy", crs=3035, pipeline_color=color, min_line_width=3)
+    path = tmp_path / "map.png"
+    fig.savefig(path, dpi=60)
+    plt.close(fig)
+    lon0, lon1, lat0, lat1 = ax.get_extent(crs=ax.projection)
+    assert -10 < lon0 < -8.5 and -3.5 < lon1 < -2  # longitude/latitude extent
+    assert _share_of_color(path, color, tol=0.05) > 0.002
+    assert _share_of_color(path, NATURAL_EARTH_STYLE["land"]) > 0.05
+
+
+@pytest.mark.skipif(not plot_functions.CARTOPY_AVAILABLE, reason="Cartopy not installed")
 def test_cartopy_projection_draws_pipelines(offline, tmp_path):
     import cartopy.crs as ccrs
 
@@ -228,14 +248,13 @@ def test_explicit_key_overrides_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("key", [None, "", "   "])
-def test_missing_key_warns_and_returns_fallback(monkeypatch, key):
+def test_missing_key_raises(monkeypatch, key):
     if key is None:
         monkeypatch.delenv("CARTO_API_KEY", raising=False)
     else:
         monkeypatch.setenv("CARTO_API_KEY", key)
-    with pytest.warns(BasemapWarning, match="CARTO_API_KEY is missing or empty"):
-        provider = get_carto_basemap()
-    assert provider == providers.OpenStreetMap.Mapnik
+    with pytest.raises(CartoKeyError, match="CARTO_API_KEY is missing or empty"):
+        get_carto_basemap()
 
 
 @pytest.mark.parametrize("source", [
@@ -274,11 +293,34 @@ def test_keys_only_over_https(monkeypatch, url, api_key):
         configure_carto_basemap(provider)
 
 
-@pytest.mark.skipif(not plot_functions.CONTEXTILY_AVAILABLE, reason="Contextily not installed")
+needs_contextily = pytest.mark.skipif(not plot_functions.CONTEXTILY_AVAILABLE,
+                                      reason="Contextily not installed")
+
+
+def _carto_failure(source, failure):
+    message = "Tile request failed: " + source.build_url()
+    if failure == "network":
+        return RuntimeError(message)
+    response = Response()
+    response.status_code = 403 if failure == "wrapped403" else failure
+    if failure == "wrapped403":
+        try:
+            raise HTTPError(message, response=response)
+        except HTTPError:
+            try:
+                # Match Contextily's wrapper, which drops the response.
+                raise HTTPError(message)
+            except HTTPError as wrapped:
+                return wrapped
+    return HTTPError(message, response=response)
+
+
+@needs_contextily
 @pytest.mark.parametrize("key,failure,warning,explicit", [
-    (None, None, None, None),
+    (None, None, "No tile source configured", None),
     (None, None, "missing or empty", "carto"),
     (None, None, None, "osm"),
+    (None, "network", "could not be loaded", "osm"),
     ("test-only-key", None, None, None),
     ("test-only-key", "network", "could not be loaded", None),
     ("test-only-key", 401, "HTTP 401", None),
@@ -287,29 +329,20 @@ def test_keys_only_over_https(monkeypatch, url, api_key):
     ("test-only-key", 429, "rate limit", None),
     ("test-only-key", 500, "could not be loaded", None),
 ])
-def test_tile_fallbacks_do_not_log_credentials(monkeypatch, capsys, recwarn, key, failure, warning, explicit):
+def test_tile_sources_and_natural_earth_fallback(monkeypatch, capsys, recwarn, tmp_path,
+                                                 key, failure, warning, explicit):
     if key is None:
         monkeypatch.delenv("CARTO_API_KEY", raising=False)
     else:
         monkeypatch.setenv("CARTO_API_KEY", key)
+    monkeypatch.setenv("GASNETSIM_TILE_CACHE", str(tmp_path / "cache"))
     sources = []
 
     def add_basemap(ax, **kwargs):
         source = kwargs["source"]
         sources.append(source)
-        if failure is not None and source["name"].startswith("CartoDB"):
-            message = "Tile request failed: " + source.build_url()
-            if failure == "network":
-                raise RuntimeError(message)
-            response = Response()
-            response.status_code = 403 if failure == "wrapped403" else failure
-            if failure == "wrapped403":
-                try:
-                    raise HTTPError(message, response=response)
-                except HTTPError:
-                    # Match Contextily's wrapper, which drops the response.
-                    raise HTTPError(message)
-            raise HTTPError(message, response=response)
+        if failure is not None:
+            raise _carto_failure(source, failure)
 
     monkeypatch.setattr(plot_functions.ctx, "add_basemap", add_basemap)
     chosen = {"carto": providers.CartoDB.Positron, "osm": providers.OpenStreetMap.Mapnik}
@@ -318,14 +351,58 @@ def test_tile_fallbacks_do_not_log_credentials(monkeypatch, capsys, recwarn, key
         fig, ax = plot_functions.plot_network_pipeline_flow_results(
             IRELAND, backend="contextily", **kwargs
         )
+    path = tmp_path / "map.png"
+    fig.savefig(path, dpi=60)
     plt.close(fig)
     if caught is not None:
         assert len(caught) == 1
         assert all("test-only-key" not in str(item.message) for item in caught)
         assert all("https://" not in str(item.message) for item in caught)
-    assert len(sources) == (2 if failure is not None else 1)
-    uses_carto = key is not None and failure is None
-    assert sources[-1]["name"] == ("CartoDB.Positron" if uses_carto else "OpenStreetMap.Mapnik")
     assert not [item for item in recwarn if issubclass(item.category, BasemapWarning)]
+
+    # At most one request, to the configured source; never a second service.
+    expected = {None: "CartoDB.Positron" if key else None, "carto": None, "osm": "OpenStreetMap.Mapnik"}
+    assert [s["name"] for s in sources] == ([expected[explicit]] if expected[explicit] else [])
+    # Without tiles, the packaged Natural Earth background is drawn.
+    natural_earth = _share_of_color(path, NATURAL_EARTH_STYLE["land"]) > 0.1
+    assert natural_earth == (warning is not None)
     captured = capsys.readouterr()
     assert "test-only-key" not in captured.out + captured.err
+
+
+@needs_contextily
+@pytest.mark.parametrize("explicit", ["osm", "carto"])
+def test_tile_requests_identify_gasnetsim_and_cache(monkeypatch, tmp_path, explicit):
+    import contextily.tile as ctx_tile
+
+    monkeypatch.setenv("CARTO_API_KEY", "test-only-key")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("GASNETSIM_TILE_CACHE", str(cache))
+    agent, location = ctx_tile.USER_AGENT, ctx_tile.memory.store_backend.location
+    seen = {}
+
+    def add_basemap(ax, **kwargs):
+        seen["agent"] = ctx_tile.USER_AGENT
+        seen["location"] = ctx_tile.memory.store_backend.location
+
+    monkeypatch.setattr(plot_functions.ctx, "add_basemap", add_basemap)
+    source = {"osm": providers.OpenStreetMap.Mapnik, "carto": providers.CartoDB.Positron}[explicit]
+    fig, _ = plot_functions.plot_network_pipeline_flow_results(
+        IRELAND, backend="contextily", basemap_provider=source)
+    plt.close(fig)
+    assert seen["agent"].startswith("GasNetSim/") and "jugit.fz-juelich.de" in seen["agent"]
+    if explicit == "osm":
+        assert seen["location"] == str(cache)  # persistent
+    else:
+        assert seen["location"] == ctx_tile.tmpdir  # keyed URLs never in the persistent cache
+    # Contextily's own settings are restored.
+    assert (ctx_tile.USER_AGENT, ctx_tile.memory.store_backend.location) == (agent, location)
+
+
+def test_default_tile_cache_location(monkeypatch, tmp_path):
+    from GasNetSim.components.utils.basemaps import tile_cache_dir
+
+    monkeypatch.setenv("GASNETSIM_TILE_CACHE", str(tmp_path))
+    assert tile_cache_dir() == tmp_path
+    monkeypatch.delenv("GASNETSIM_TILE_CACHE")
+    assert tile_cache_dir().name == "tiles"

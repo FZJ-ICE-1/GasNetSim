@@ -2,17 +2,21 @@
 
 The default background is a packaged copy of Natural Earth 1:50m countries and
 lakes (public domain), drawn with GeoPandas. It needs neither credentials nor
-network access. Online raster tiles (OpenStreetMap, CARTO) remain available
-through the Contextily backend; CARTO tiles need an API key, which is read
-from CARTO_API_KEY and only ever sent over HTTPS.
+network access. Online raster tiles remain available through the Contextily
+backend: CARTO with an API key (read from CARTO_API_KEY and only ever sent
+over HTTPS) or any provider passed explicitly, such as OpenStreetMap. Tile
+requests identify GasNetSim, and keyless tiles are cached persistently. If
+tiles cannot be loaded, the Natural Earth background is drawn instead.
 """
 
 import json
 import os
+import sys
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from importlib.resources import as_file, files
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import geopandas as gpd
@@ -143,8 +147,72 @@ def add_naturalearth_to_cartopy(ax, extent, style=None):
 
 
 # --------------------------------------------------------------------------
-# Online tiles (optional): CARTO authentication
+# Online tiles (optional): identification, caching and CARTO authentication
 # --------------------------------------------------------------------------
+
+PROJECT_URL = "https://jugit.fz-juelich.de/iek-10/public/simulation/gasnetsim"
+
+
+class CartoKeyError(ValueError):
+    """A CARTO tile source was requested without an API key."""
+
+
+def tile_user_agent():
+    """User-Agent sent with tile requests, identifying GasNetSim as the OSM tile policy asks."""
+    try:
+        from importlib.metadata import version
+
+        release = version("GasNetSim")
+    except Exception:
+        release = "unknown"
+    return f"GasNetSim/{release} (+{PROJECT_URL})"
+
+
+def tile_cache_dir():
+    """Persistent cache for downloaded tiles of providers that need no key.
+
+    GASNETSIM_TILE_CACHE if set, otherwise the user's cache directory
+    (~/Library/Caches/GasNetSim/tiles on macOS, %LOCALAPPDATA%/GasNetSim/Cache/tiles
+    on Windows, $XDG_CACHE_HOME/gasnetsim/tiles or ~/.cache/gasnetsim/tiles
+    elsewhere). Delete the directory to clear the cache.
+    """
+    configured = os.environ.get("GASNETSIM_TILE_CACHE", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    home = Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Caches" / "GasNetSim" / "tiles"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        return Path(base) / "GasNetSim" / "Cache" / "tiles"
+    base = os.environ.get("XDG_CACHE_HOME") or str(home / ".cache")
+    return Path(base) / "gasnetsim" / "tiles"
+
+
+@contextmanager
+def tile_request_settings(source):
+    """Identify GasNetSim and choose the tile cache while Contextily downloads.
+
+    Contextily sends its own random User-Agent and caches tiles in a temporary
+    directory that is deleted at exit. Within this context, requests carry
+    tile_user_agent(), and tiles of keyless providers are kept in
+    tile_cache_dir(), so that they are not downloaded again. CARTO tiles stay
+    in Contextily's temporary cache: its index records the tile URLs, which
+    contain the key. Both settings are restored afterwards.
+    """
+    import contextily.tile as ctx_tile
+
+    previous_agent = ctx_tile.USER_AGENT
+    backend = ctx_tile.memory.store_backend
+    previous_location = backend.location
+    ctx_tile.USER_AGENT = tile_user_agent()
+    backend.location = ctx_tile.tmpdir if is_carto_basemap(source) else str(tile_cache_dir())
+    try:
+        yield
+    finally:
+        ctx_tile.USER_AGENT = previous_agent
+        backend.location = previous_location
+
 
 def is_carto_basemap(source):
     """Identify CARTO's tile hosts without inspecting or displaying credentials."""
@@ -154,17 +222,15 @@ def is_carto_basemap(source):
 
 
 def configure_carto_basemap(source, api_key=None):
-    """Key a CARTO provider/URL; warn and use OpenStreetMap if the key is missing.
+    """Add the CARTO API key to a CARTO provider or URL; leave other sources unchanged.
 
     Read CARTO_API_KEY when no explicit key is supplied. Existing keyed URLs
-    remain usable. Leave other sources unchanged and never mutate the shared
-    xyzservices provider catalog. A key is only attached to, or kept in, an
-    HTTPS URL: any other scheme raises ValueError, so that the key is never
-    sent in plain text. Key validity is checked by the tile service when tiles
-    are requested, not here.
+    remain usable. The shared xyzservices provider catalog is never modified.
+    A key is only attached to, or kept in, an HTTPS URL: any other scheme
+    raises ValueError, so that the key is never sent in plain text. Without a
+    key, CartoKeyError (a ValueError) explains how to set one. Key validity is
+    checked by the tile service when tiles are requested, not here.
     """
-    from xyzservices import providers
-
     if not is_carto_basemap(source):
         return source
     url = source if isinstance(source, str) else source.get("url", "")
@@ -179,13 +245,10 @@ def configure_carto_basemap(source, api_key=None):
     if not key:
         if has_key:
             return source
-        warnings.warn(
+        raise CartoKeyError(
             "CARTO_API_KEY is missing or empty. Set it in your application environment "
-            "or pass api_key= to get_carto_basemap(). Using OpenStreetMap instead.",
-            BasemapWarning,
-            stacklevel=2,
+            "or pass api_key= to get_carto_basemap()."
         )
-        return providers.OpenStreetMap.Mapnik.copy()
     query = [(name, value) for name, value in query if name != "key"]
     query.append(("key", key))
     url = urlunsplit(parts._replace(query=urlencode(query)))
@@ -201,8 +264,8 @@ def get_carto_basemap(style="Positron", api_key=None):
 
     ``style`` is a key in ``xyzservices.providers.CartoDB`` (e.g. Positron,
     Voyager or DarkMatter). The returned provider contains the credential:
-    do not print it or publish its serialized representation.
-    A missing key emits BasemapWarning and returns OpenStreetMap instead.
+    do not print it or publish its serialized representation. Without a key,
+    CartoKeyError is raised.
     """
     from xyzservices import providers
 
@@ -214,18 +277,21 @@ def get_carto_basemap(style="Positron", api_key=None):
 def default_tile_provider():
     """Tile source of the Contextily backend when none is given.
 
-    CARTO Positron if CARTO_API_KEY is set, otherwise OpenStreetMap, without a
-    warning: the key is optional for the Contextily backend.
+    CARTO Positron if CARTO_API_KEY is set, otherwise None: other providers,
+    including OpenStreetMap, are only used when passed explicitly.
     """
-    from xyzservices import providers
-
     if os.environ.get("CARTO_API_KEY", "").strip():
         return get_carto_basemap()
-    return providers.OpenStreetMap.Mapnik.copy()
+    return None
 
 
-def warn_carto_failure(error):
-    """Explain a failed CARTO request without including exception URLs or keys."""
+def warn_tile_failure(source, error):
+    """Explain a failed tile request without including exception URLs or keys."""
+    fallback = "Using the Natural Earth background instead."
+    if not is_carto_basemap(source):
+        warnings.warn(f"Map tiles could not be loaded ({type(error).__name__}). {fallback}",
+                      BasemapWarning, stacklevel=2)
+        return
     # Contextily can wrap HTTPError without retaining its response attribute.
     # The original requests error is still available in the exception chain.
     status = None
@@ -246,4 +312,4 @@ def warn_carto_failure(error):
         message = "CARTO rate limit reached (HTTP 429). Check your usage in the CARTO dashboard. "
     else:
         message = "CARTO tiles could not be loaded. Check your connection and CARTO configuration. "
-    warnings.warn(message + "Trying OpenStreetMap instead.", BasemapWarning, stacklevel=2)
+    warnings.warn(message + fallback, BasemapWarning, stacklevel=2)
