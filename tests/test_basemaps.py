@@ -432,3 +432,67 @@ def test_tile_cache_metadata(offline, monkeypatch, tmp_path, source, persistent)
     records = list(cache.rglob("metadata.json"))
     assert all(b"sample-key" not in p.read_bytes() for p in records)
     assert bool(records) == persistent
+
+
+# xyzservices 2026.9 and later define CARTO providers with a key placeholder:
+# url "...png?key={apikey}" and apikey "<insert your API key here>".
+CARTO_TEMPLATES = {
+    "without key parameter": TileProvider(
+        name="CartoDB.Positron", attribution="(C) OpenStreetMap contributors (C) CARTO",
+        url="https://{s}.basemaps.cartocdn.com/{variant}/{z}/{x}/{y}{r}.png",
+        subdomains="abcd", variant="light_all"),
+    "with apikey placeholder": TileProvider(
+        name="CartoDB.Positron", attribution="(C) OpenStreetMap contributors (C) CARTO",
+        url="https://{s}.basemaps.cartocdn.com/{variant}/{z}/{x}/{y}{r}.png?key={apikey}",
+        subdomains="abcd", variant="light_all", apikey="<insert your API key here>"),
+}
+
+
+@pytest.mark.parametrize("template", CARTO_TEMPLATES)
+def test_carto_provider_formats_receive_the_key(monkeypatch, template):
+    monkeypatch.setenv("CARTO_API_KEY", "test key&?+")
+    source = CARTO_TEMPLATES[template]
+    original = dict(source)
+    provider = configure_carto_basemap(source)
+    url = provider.build_url(x=1, y=2, z=3)  # raises while a placeholder is unfilled
+    assert url.startswith("https://a.basemaps.cartocdn.com/light_all/3/1/2")
+    assert parse_qs(urlsplit(url).query) == {"key": ["test key&?+"]}
+    assert not provider.requires_token()
+    assert "apikey" not in provider
+    assert dict(source) == original  # the given provider is not modified
+
+
+@pytest.mark.parametrize("template", CARTO_TEMPLATES)
+def test_carto_provider_formats_without_key_raise(monkeypatch, template):
+    monkeypatch.delenv("CARTO_API_KEY", raising=False)
+    with pytest.raises(CartoKeyError):
+        configure_carto_basemap(CARTO_TEMPLATES[template])
+
+
+def test_filled_apikey_field_is_an_existing_key(monkeypatch):
+    monkeypatch.setenv("CARTO_API_KEY", "environment")
+    filled = CARTO_TEMPLATES["with apikey placeholder"](apikey="mine")
+    assert configure_carto_basemap(filled) is filled
+    assert parse_qs(urlsplit(filled.build_url()).query)["key"] == ["mine"]
+    replaced = configure_carto_basemap(filled, api_key="explicit")
+    assert parse_qs(urlsplit(replaced.build_url()).query)["key"] == ["explicit"]
+    http = filled.copy()
+    http["url"] = http["url"].replace("https://", "http://")
+    with pytest.raises(ValueError, match="HTTPS"):
+        configure_carto_basemap(http)
+
+
+@needs_contextily
+def test_plot_sends_key_with_placeholder_provider(monkeypatch, recwarn):
+    monkeypatch.setenv("CARTO_API_KEY", "test-only-key")
+    urls = []
+
+    def add_basemap(ax, **kwargs):
+        urls.append(kwargs["source"].build_url(x=1, y=2, z=3))
+
+    monkeypatch.setattr(plot_functions.ctx, "add_basemap", add_basemap)
+    fig, _ = plot_functions.plot_network_pipeline_flow_results(
+        IRELAND, backend="contextily", basemap_provider=CARTO_TEMPLATES["with apikey placeholder"])
+    plt.close(fig)
+    assert [parse_qs(urlsplit(u).query)["key"] for u in urls] == [["test-only-key"]]
+    assert not [w for w in recwarn if issubclass(w.category, BasemapWarning)]
