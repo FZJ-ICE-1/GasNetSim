@@ -21,13 +21,29 @@ import matplotlib
 from matplotlib.collections import PatchCollection
 import warnings
 
+from pyproj import CRS, Transformer
+
+from .basemaps import (
+    BasemapWarning,
+    CartoKeyError,
+    add_naturalearth_background,
+    add_naturalearth_to_cartopy,
+    configure_carto_basemap,
+    default_tile_provider,
+    tile_request_settings,
+    warn_tile_failure,
+)
+
 # Optional imports for different backends
 try:
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
     CARTOPY_AVAILABLE = True
 except ImportError:
     CARTOPY_AVAILABLE = False
+
+BACKENDS = ("auto", "naturalearth", "shapefile", "cartopy", "contextily", "basic")
+_BACKEND_LABELS = {"naturalearth": "Natural Earth", "shapefile": "Shapefile",
+                   "cartopy": "Cartopy", "contextily": "Contextily", "basic": "Basic"}
 
 try:
     import contextily as ctx
@@ -68,25 +84,40 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
                                        basemap_provider=None, crs=4326, 
                                        cartopy_projection=None, figsize=(10, 8), 
                                        pipeline_color="#FABE50", alpha=1.0, 
-                                       line_width_scale=1.0, min_line_width=0.5, 
-                                       margin_factor=0.2, **kwargs):
+                                       line_width_scale=1.0, min_line_width=0.5,
+                                       margin_factor=0.2, basemap_style=None, **kwargs):
     """
     Plot network pipeline flow results with multiple backend options.
-    
+
+    The default background is a packaged copy of Natural Earth: plotting with
+    ``backend="auto"`` never requests online map tiles.
+
     Parameters:
     -----------
     network : Network
         The gas network object containing pipelines and flow data
     backend : str, default "auto"
-        Plotting backend: "auto", "shapefile", "cartopy", "contextily", or "basic"
+        "auto": the shapefile if ``shapefile_path`` exists, otherwise "naturalearth".
+        "naturalearth": packaged Natural Earth countries and lakes (offline).
+        "shapefile": your own GIS data from ``shapefile_path``.
+        "cartopy": packaged Natural Earth in a Cartopy projection (offline).
+        "contextily": online raster tiles (OpenStreetMap, or CARTO with a key).
+        "basic": pipelines only, without a background.
     shapefile_path : Path, optional
         Path to shapefile for background (required for "shapefile" backend)
-    basemap_provider : str, optional
-        Basemap provider for contextily (defaults to best available)
+    basemap_provider : str or xyzservices.TileProvider, optional
+        Tile source of the "contextily" backend, e.g.
+        contextily.providers.OpenStreetMap.Mapnik. Defaults to CARTO Positron
+        when CARTO_API_KEY is set. CARTO sources receive CARTO_API_KEY, over
+        HTTPS only. Without a source, or if its tiles cannot be loaded, the
+        Natural Earth background is drawn instead.
     crs : int, default 4326
         Coordinate reference system EPSG code
     cartopy_projection : cartopy.crs projection, optional
         Cartopy projection to use (defaults to PlateCarree)
+    basemap_style : dict, optional
+        Colours of the Natural Earth background ("land", "water", "border",
+        "border_width"); see ``basemaps.NATURAL_EARTH_STYLE``.
     figsize : tuple, default (10, 8)
         Figure size in inches
     pipeline_color : str, default "#FABE50"
@@ -107,30 +138,26 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
     fig, ax : matplotlib figure and axes objects
     """
     
-    # Determine the best available backend
+    if backend not in BACKENDS:
+        raise ValueError(f"Unknown backend {backend!r}; choose one of {', '.join(BACKENDS)}.")
+    if shapefile_path is not None:
+        shapefile_path = Path(shapefile_path)
+
+    # The automatic choice never uses online tiles.
     if backend == "auto":
-        if shapefile_path and shapefile_path.exists():
-            backend = "shapefile"
-        elif CONTEXTILY_AVAILABLE:
-            backend = "contextily"
-        elif CARTOPY_AVAILABLE:
-            backend = "cartopy"
-        else:
-            backend = "basic"
-            warnings.warn("No enhanced backends available, using basic plotting")
-    
+        backend = "shapefile" if shapefile_path and shapefile_path.exists() else "naturalearth"
+
     # Validate backend availability
     if backend == "cartopy" and not CARTOPY_AVAILABLE:
-        warnings.warn("Cartopy not available, falling back to basic plotting")
-        backend = "basic"
+        warnings.warn("Cartopy not available, falling back to the Natural Earth background")
+        backend = "naturalearth"
     if backend == "contextily" and not CONTEXTILY_AVAILABLE:
-        warnings.warn("Contextily not available, falling back to basic plotting")
-        backend = "basic"
+        warnings.warn("Contextily not available, falling back to the Natural Earth background")
+        backend = "naturalearth"
     if backend == "shapefile" and (not shapefile_path or not shapefile_path.exists()):
-        warnings.warn("Shapefile not found, falling back to available backend")
-        backend = "auto"
-        return plot_network_pipeline_flow_results(network, backend=backend, **kwargs)
-    
+        warnings.warn("Shapefile not found, falling back to the Natural Earth background")
+        backend = "naturalearth"
+
     # Prepare pipeline data
     pipeline_flows = [p.flow_rate for p in network.pipelines.values()]
     
@@ -159,34 +186,42 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
         linewidth = max(abs(flow_rate) * line_width_scale / 10, min_line_width)
         linewidths.append(linewidth)
     
+    # Cartopy places longitude/latitude in its projection: convert projected input.
+    extent_crs = crs
+    if backend == "cartopy" and not CRS.from_user_input(crs).equals(CRS.from_epsg(4326)):
+        to_lonlat = Transformer.from_crs(crs, 4326, always_xy=True).transform
+        lines = [np.column_stack(to_lonlat(line[:, 0], line[:, 1])) for line in lines]
+        extent_crs = 4326
+
+    # Map extent: pipeline coordinates with a configurable margin
+    all_coords = np.concatenate(lines)
+    x_min, y_min = all_coords.min(axis=0)
+    x_max, y_max = all_coords.max(axis=0)
+    x_span, y_span = x_max - x_min, y_max - y_min
+    if x_span == 0 and y_span == 0:  # a single location: 1 degree or 100 km wide
+        x_margin = y_margin = 0.5 if CRS.from_user_input(extent_crs).is_geographic else 50e3
+    else:  # a straight north-south or east-west network: as wide as it is long
+        x_margin = margin_factor * (x_span or y_span)
+        y_margin = margin_factor * (y_span or x_span)
+        if x_span == 0:
+            x_margin += 0.5 * y_span
+        if y_span == 0:
+            y_margin += 0.5 * x_span
+    extent = (x_min - x_margin, x_max + x_margin, y_min - y_margin, y_max + y_margin)
+
     # Create figure based on backend
-    if backend == "cartopy":
+    if backend == "naturalearth":
+        fig, ax = plt.subplots(figsize=figsize)
+        add_naturalearth_background(ax, extent, crs=crs, style=basemap_style)
+
+    elif backend == "cartopy":
         projection = cartopy_projection or ccrs.PlateCarree()
         fig, ax = plt.subplots(figsize=figsize, subplot_kw={'projection': projection})
-        
-        # Add map features
-        ax.add_feature(cfeature.COASTLINE, alpha=0.7)
-        ax.add_feature(cfeature.BORDERS, alpha=0.5)
-        ax.add_feature(cfeature.OCEAN, color='lightblue', alpha=0.3)
-        ax.add_feature(cfeature.LAND, color='lightgray', alpha=0.3)
-        
-        # Set extent based on pipeline coordinates with configurable margin
-        all_coords = np.concatenate([line for line in lines])
-        if len(all_coords) > 0:
-            x_range = all_coords[:, 0].max() - all_coords[:, 0].min()
-            y_range = all_coords[:, 1].max() - all_coords[:, 1].min()
-            x_margin = margin_factor * x_range
-            y_margin = margin_factor * y_range
-            ax.set_extent([
-                all_coords[:, 0].min() - x_margin,
-                all_coords[:, 0].max() + x_margin,
-                all_coords[:, 1].min() - y_margin,
-                all_coords[:, 1].max() + y_margin
-            ], crs=ccrs.PlateCarree())
-        
-        # Add gridlines
+        ax.set_extent(extent, crs=ccrs.PlateCarree())
+        # Packaged Natural Earth instead of cartopy.feature, which downloads on first use
+        add_naturalearth_to_cartopy(ax, extent, style=basemap_style)
         ax.gridlines(draw_labels=True, alpha=0.3)
-        
+
     elif backend == "shapefile":
         fig, ax = plt.subplots(figsize=figsize)
         
@@ -216,49 +251,36 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
             ax.set_xlim(bounds[0] - x_margin, bounds[2] + x_margin)
             ax.set_ylim(bounds[1] - y_margin, bounds[3] + y_margin)
             
-            # Add basemap with multiple provider fallbacks
-            basemap_providers = []
-            if basemap_provider:
-                basemap_providers.append(basemap_provider)
-            
-            # Add default reliable providers (only use available ones)
-            reliable_providers = []
-            
-            # Try CartoDB.Positron (most reliable)
+            # One tile source, requested once. CARTO gets its key without
+            # modifying shared providers or logging URLs. Any failure falls back
+            # to the packaged Natural Earth background, never to another service.
+            provider = None
+            fallback = "Using the Natural Earth background instead."
             try:
-                reliable_providers.append(ctx.providers.CartoDB.Positron)
-            except AttributeError:
-                pass
-            
-            # Try OpenStreetMap.Mapnik
-            try:
-                reliable_providers.append(ctx.providers.OpenStreetMap.Mapnik)
-            except AttributeError:
-                pass
-            
-            # Add direct URLs as fallbacks
-            reliable_providers.extend([
-                "https://a.tile.openstreetmap.org/{z}/{x}/{y}.png",  # Direct OSM URL
-                "https://tile.openstreetmap.org/{z}/{x}/{y}.png",   # Alternative OSM URL
-                "https://c.tile.openstreetmap.org/{z}/{x}/{y}.png"  # Another OSM server
-            ])
-            
-            basemap_providers.extend(reliable_providers)
-            
+                if basemap_provider is not None:
+                    provider = configure_carto_basemap(basemap_provider)
+                else:
+                    provider = default_tile_provider()
+                    if provider is None:
+                        warnings.warn(
+                            "No tile source configured: set CARTO_API_KEY, or pass basemap_provider "
+                            "(e.g. contextily.providers.OpenStreetMap.Mapnik). " + fallback,
+                            BasemapWarning)
+            except CartoKeyError as error:
+                warnings.warn(f"{error} {fallback}", BasemapWarning)
+
             basemap_loaded = False
-            for provider in basemap_providers:
+            if provider is not None:
                 try:
-                    ctx.add_basemap(ax, crs=gdf_points.crs, source=provider, alpha=0.7)
+                    with tile_request_settings(provider):
+                        ctx.add_basemap(ax, crs=gdf_points.crs, source=provider, alpha=0.7)
                     basemap_loaded = True
-                    print(f"Successfully loaded basemap using: {provider}")
-                    break
-                except Exception as e:
-                    continue  # Try next provider
-            
+                except Exception as error:
+                    warn_tile_failure(provider, error)
+
             if not basemap_loaded:
-                warnings.warn("Failed to load any basemap providers. Using basic plot without background.")
-                # Don't change backend to basic, just continue without background
-                ax.set_facecolor('lightblue')  # Use a light background color
+                add_naturalearth_background(ax, (*ax.get_xlim(), *ax.get_ylim()), crs=3857,
+                                            style=basemap_style)
         else:
             backend = "basic"
     
@@ -279,6 +301,10 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
                 converted_lines.append(converted_coords)
             lines = converted_lines
         
+        # Cartopy: the coordinates are longitude/latitude, whatever the map projection
+        if backend == "cartopy":
+            kwargs = {"transform": ccrs.PlateCarree(), **kwargs}
+
         # Create LineCollection
         lc = LineCollection(lines, colors=colors, linewidths=linewidths, **kwargs)
         ax.add_collection(lc)
@@ -293,7 +319,7 @@ def plot_network_pipeline_flow_results(network, backend="auto", shapefile_path=N
         ax.get_yaxis().set_ticks([])
     
     # Add title with backend info
-    title = f"Gas Network Pipeline Flow Results ({backend.title()} Backend)"
+    title = f"Gas Network Pipeline Flow Results ({_BACKEND_LABELS[backend]} Backend)"
     ax.set_title(title, fontsize=12, pad=20)
     
     # Add colorbar or legend if flow rates vary significantly

@@ -78,6 +78,22 @@ test:python312:
   variables:
     PYTHON_VERSION: "3.12"
 
+# Build the wheel, install it into a clean environment (dependencies as locked
+# in uv.lock) and check that the packaged map data are included and plotting
+# works without network access.
+test:package:
+  stage: test
+  image: python:3.12
+  before_script:
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+  script:
+    - uv build --wheel --out-dir dist
+    - uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/locked.txt
+    - uv venv /tmp/wheel-env --python 3.12
+    - uv pip install --python /tmp/wheel-env/bin/python -r /tmp/locked.txt dist/*.whl
+    - cd /tmp && /tmp/wheel-env/bin/python -I "$CI_PROJECT_DIR/tools/check_installed_package.py"
+
 #test:python313:
 #  <<: *test_template
 #  variables:
