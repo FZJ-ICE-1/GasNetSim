@@ -338,7 +338,36 @@ numba==0.60.0 ; python_full_version < '3.10'
     # via gasnetsim
 numba==0.63.1 ; python_full_version >= '3.10'
     # via gasnetsim
-numpy==1.26.4
+numpy==2.0.2 ; python_full_version < '3.10'
+    # via
+    #   cantera
+    #   contourpy
+    #   gasnetsim
+    #   geopandas
+    #   matplotlib
+    #   numba
+    #   pandas
+    #   pyogrio
+    #   rasterio
+    #   scipy
+    #   seaborn
+    #   shapely
+numpy==2.2.6 ; python_full_version == '3.10.*'
+    # via
+    #   cantera
+    #   cartopy
+    #   contourpy
+    #   gasnetsim
+    #   geopandas
+    #   matplotlib
+    #   numba
+    #   pandas
+    #   pyogrio
+    #   rasterio
+    #   scipy
+    #   seaborn
+    #   shapely
+numpy==2.3.5 ; python_full_version >= '3.11'
     # via
     #   cantera
     #   cartopy

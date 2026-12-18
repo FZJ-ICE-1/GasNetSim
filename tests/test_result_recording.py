@@ -146,3 +146,32 @@ def test_npz_batch_results_are_step_by_pipe_in_every_part(network, tmp_path):
         arr = np.load(path, allow_pickle=True)["pipeline_batch_locations"]
         assert arr.shape == (1, len(network.pipelines))
         assert all(isinstance(cell, list) for cell in arr[0])
+
+
+@pytest.mark.parametrize("fmt", ["csv", "excel"])
+@pytest.mark.parametrize("key", ["pipeline_batch_locations", "pipeline_batch_hydrogen_fraction"])
+def test_batch_cells_round_trip_as_plain_numbers(tmp_path, fmt, key):
+    """Lists in spreadsheet cells must be readable without importing NumPy."""
+    import json
+    from GasNetSim.simulation.timeseries import save_time_series_results_to_file
+
+    batch = [np.float64(0.125), np.float32(0.1), np.float32(1e-8)]
+    rows = {key: [[batch], [[]], [None]], "pipeline_ids": [17],
+            "converged": [True, True, False]}
+    paths = save_time_series_results_to_file(
+        rows, [0, 1, 2], output_format=fmt, output_filename=str(tmp_path / "run")
+    )
+    sheet = key.replace("_", " ").title()
+    if fmt == "csv":
+        df = pd.read_csv(tmp_path / "run" / f"{sheet}.csv", index_col=0)
+    else:
+        df = pd.read_excel(paths[0], sheet_name=sheet, index_col=0)
+    cells = df["pipeline_17"]
+    # Preserve the short NumPy 1 spelling of float32 values in text cells.
+    assert cells.iloc[0] == "[0.125, 0.1, 1e-08]"
+    decoded = json.loads(cells.iloc[0])
+    assert decoded[0] == batch[0]
+    np.testing.assert_array_equal(np.asarray(decoded[1:], dtype=np.float32), batch[1:])
+    assert json.loads(cells.iloc[1]) == []
+    assert pd.isna(cells.iloc[2])
+    assert isinstance(batch[0], np.float64) and isinstance(batch[1], np.float32)

@@ -94,6 +94,38 @@ test:package:
     - uv pip install --python /tmp/wheel-env/bin/python -r /tmp/locked.txt dist/*.whl
     - cd /tmp && /tmp/wheel-env/bin/python -I "$CI_PROJECT_DIR/tools/check_installed_package.py"
 
+# The lock file resolves NumPy 2. GasNetSim still supports NumPy 1: run the
+# tests with NumPy 1.26 in a separate environment, so that the cached .venv
+# of the other jobs keeps the locked versions.
+test:numpy1:
+  <<: *test_template
+  variables:
+    PYTHON_VERSION: "3.12"
+    UV_PROJECT_ENVIRONMENT: "/tmp/numpy1-env"
+  script:
+    - uv pip install --python /tmp/numpy1-env/bin/python "numpy==1.26.4"
+    - uv run --no-sync python -c "import numpy; assert numpy.__version__ == '1.26.4', numpy.__version__"
+    - uv run --no-sync pytest -q
+
+# A fresh installation, as `pip install GasNetSim` gives it: the wheel with the
+# newest dependency versions its requirements allow, not the lock file. The
+# tests run from a copy outside the source tree, so the installed package is
+# the one under test.
+test:fresh-install:
+  stage: test
+  image: python:3.12
+  before_script:
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+  script:
+    - uv build --wheel --out-dir dist
+    - uv venv /tmp/fresh-env --python 3.12
+    - uv pip install --python /tmp/fresh-env/bin/python dist/*.whl pytest parameterized cantera
+    - mkdir /tmp/fresh-run && cp -r tests examples /tmp/fresh-run/
+    - cd /tmp/fresh-run
+    - /tmp/fresh-env/bin/python -c "import GasNetSim, numpy, pandas, pyarrow; assert 'site-packages' in GasNetSim.__file__; print(numpy.__version__, pandas.__version__, pyarrow.__version__)"
+    - /tmp/fresh-env/bin/python -m pytest tests -q -p no:cacheprovider
+
 #test:python313:
 #  <<: *test_template
 #  variables:
