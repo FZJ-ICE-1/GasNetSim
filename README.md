@@ -56,7 +56,7 @@ The project is released under the terms of the [MPL 2.0](https://mozilla.org/MPL
 
 <!-- Dependencies -->
 
-- `numpy` >= 1.19.2, < 2.0.0
+- `numpy` >= 1.19.2, < 3.0.0
 - `matplotlib` >= 3.3.2
 - `scipy` >= 1.5.2
 - `pandas` >= 1.1.3

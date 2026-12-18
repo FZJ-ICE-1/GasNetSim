@@ -362,14 +362,25 @@ def _column_ids(ids, n):
     return list(ids)
 
 
-def _frames(results: Dict, time_steps, converged, node_ids=None, pipeline_ids=None) -> Dict[str, pd.DataFrame]:
+def _batch_cell_text(values):
+    """Render one list for CSV or Excel, keeping a failed step blank."""
+    if values is None:
+        return None
+    # NumPy 2 includes type names in repr(), which lists use for elements.
+    # Format scalars directly so float32 keeps its own shortest decimal.
+    return "[" + ", ".join(map(str, values)) + "]"
+
+
+def _frames(results: Dict, time_steps, converged, node_ids=None, pipeline_ids=None,
+            *, text_batches=False) -> Dict[str, pd.DataFrame]:
     """One table per key; columns named node_<ID> / pipeline_<ID>."""
     frames = {"Converged": pd.DataFrame({"converged": converged}, index=time_steps)}
     for key, data in results.items():
         if key in RAGGED_KEYS:
             ids = _column_ids(pipeline_ids, len(data[0])) if data else []
             frames[key.replace("_", " ").title()] = pd.DataFrame(
-                data, index=time_steps, columns=[f"pipeline_{i}" for i in ids] if data else None,
+                [[_batch_cell_text(cell) for cell in row] for row in data] if text_batches else data,
+                index=time_steps, columns=[f"pipeline_{i}" for i in ids] if data else None,
             )
             continue
         arr = np.asarray(data)
@@ -423,7 +434,8 @@ def write_results(results: Dict, time_steps, converged, output_format: str, name
         )
         return [path]
 
-    frames = _frames(results, time_steps, converged, node_ids, pipeline_ids)
+    frames = _frames(results, time_steps, converged, node_ids, pipeline_ids,
+                     text_batches=fmt in ("csv", "excel"))
     if fmt == "excel":
         path = f"{name}.xlsx"
         with pd.ExcelWriter(path) as writer:
