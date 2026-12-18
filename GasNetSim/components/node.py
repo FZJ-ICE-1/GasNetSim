@@ -9,7 +9,8 @@
 from scipy.constants import bar
 
 from .gas_mixture.typical_mixture_composition import NATURAL_GAS_gri30
-from .gas_mixture.gas_mixture import calculate_gas_mixture, reference_temperatures
+from .gas_mixture.gas_mixture import calculate_gas_mixture, reference_conditions
+from .gas_mixture import standard_conditions
 from ..utils.exception import InitializationError
 
 
@@ -103,8 +104,8 @@ class Node:
                 raise InitializationError(f"Either pressure or flow should be known: node {self.index}.")
 
     def update_gas_mixture(self):
-        # Keep the reference temperatures the node's mixture was calculated with.
-        references = reference_temperatures(self.gas_mixture)
+        # Keep the reference conditions the node's mixture was calculated with.
+        references = reference_conditions(self.gas_mixture)
         try:
             self.gas_mixture = calculate_gas_mixture(
                 composition=self.get_mole_fraction(),
@@ -135,15 +136,40 @@ class Node:
         # return mole_fraction
         return self.gas_mixture.composition
 
+    @property
+    def supply_gas_mixture(self):
+        """Gas mixture of the gas this node injects when its flow is negative.
+
+        That is the node's input composition (``gas_composition``), not its
+        current ``gas_mixture``: composition tracking replaces the latter by the
+        mixture of everything arriving at the node, which includes this supply.
+        Only standard-condition quantities of it are used, which do not depend
+        on pressure; it is recomputed if the standard conditions change.
+        """
+        key = (standard_conditions.STANDARD_TEMPERATURE, standard_conditions.STANDARD_PRESSURE,
+               standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC)
+        cached = getattr(self, "_supply_gas_mixture", None)
+        if cached is None or cached[0] != key:
+            mixture = calculate_gas_mixture(
+                composition=self.gas_composition, temperature=288.15, pressure=50 * bar
+            )
+            cached = self._supply_gas_mixture = (key, mixture)
+        return cached[1]
+
+    def _hhv_j_per_sm3(self, flow):
+        """HHV of the gas a flow of this sign carries: the node's own supply
+        gas for injection (negative), the gas present at the node otherwise."""
+        if flow is not None and flow < 0:
+            return self.supply_gas_mixture.HHV_J_per_sm3
+        return self.gas_mixture.HHV_J_per_sm3
+
     def convert_energy_to_volumetric_flow(self):
         """
         Convert energy flow rate (MW) into volumetric flow rate (sm^3/s)
         :return:
         """
-        # HHV = calc_heating_value(self.gas_mixture)
-        # HHV = self.gas_mixture.heating_value(hhv=True, parameter="mass")
         self.volumetric_flow = (
-            self.energy_flow / self.gas_mixture.HHV_J_per_sm3 * 1e6
+            self.energy_flow / self._hhv_j_per_sm3(self.energy_flow) * 1e6
         )  # sm3/s
 
     def convert_volumetric_to_energy_flow(self):
@@ -151,9 +177,8 @@ class Node:
         Convert volumetric flow rate (sm^3/s) into energy flow rate (MW)
         :return:
         """
-        # HHV = self.gas_mixture.heating_value(hhv=True, parameter="mass")
         self.energy_flow = (
-            self.volumetric_flow * self.gas_mixture.HHV_J_per_sm3 / 1e6
+            self.volumetric_flow * self._hhv_j_per_sm3(self.volumetric_flow) / 1e6
         )  # MJ/s
 
 

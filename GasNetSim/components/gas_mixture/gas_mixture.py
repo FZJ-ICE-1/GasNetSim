@@ -6,13 +6,16 @@
 #     Last change on 8/7/24, 2:20 PM
 #     Last change by yifei
 #    *****************************************************************************
+import math
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Union
 
 import numpy as np
 from scipy.constants import atm, zero_Celsius
 
+from . import standard_conditions
+from ...utils.exception import GasStateError
 from .eos import (
     calculate_gerg2008_properties,
     convert_gerg2008_to_dictionary,
@@ -34,7 +37,7 @@ class GasMixture:
     composition: OrderedDict
     eos_composition: np.ndarray
     method: str = "GERG-2008"
-    viscosity_method: str = "Herning-Zipperer"
+    viscosity_method: str = "LBC"
     compressibility: float = None
     specific_gravity: float = None
     molar_mass: float = None
@@ -46,6 +49,9 @@ class GasMixture:
     R_specific: float = None
     HHV_J_per_m3: float = None
     HHV_J_per_sm3: float = None
+    # Superior Wobbe index HHV_J_per_sm3 / sqrt(SG), SG = M / M_air (ideal-gas
+    # relative density, the basis of the ideal-gas standard volume) [J/sm3].
+    WI_J_per_sm3: float = None
     HHV_J_per_kg: float = None
     LHV_J_per_m3: float = None
     LHV_J_per_sm3: float = None
@@ -62,6 +68,12 @@ class GasMixture:
     # that recalculating the mixture (update_gas_mixture) uses the same ones.
     T_ref_dens_degreeC: float = 0.0
     T_ref_comb_degreeC: float = 25.0
+    # Reference pressure of the standard-condition properties [Pa].
+    p_ref_dens_Pa: float = atm
+    # (pressure, temperature, EOS composition) the properties above were
+    # computed at. Kept separately because callers overwrite eos_composition
+    # (e.g. composition tracking) before the properties are recomputed.
+    evaluated_state: tuple = field(default=None, repr=False)
 
 
 def calculate_gas_mixture(
@@ -69,9 +81,10 @@ def calculate_gas_mixture(
     temperature: float,
     composition: CompositionInput,
     method: str = "GERG-2008",
-    viscosity_method: str = "Herning-Zipperer",
-    T_ref_dens_degreeC: float = 0.0,
-    T_ref_comb_degreeC: float = 25.0,
+    viscosity_method: str = "LBC",
+    T_ref_dens_degreeC: float = None,
+    T_ref_comb_degreeC: float = None,
+    p_ref_dens_Pa: float = None,
 ) -> GasMixture:
     """
     Calculate EOS-backed gas mixture properties.
@@ -81,10 +94,26 @@ def calculate_gas_mixture(
         temperature: Gas temperature [K].
         composition: Component mole fractions as a dictionary or GERG-2008 array.
         method: EOS method. Currently only GERG-2008 is supported.
-        viscosity_method: Viscosity calculation method.
-        T_ref_dens_degreeC: Reference temperature for standard density and volume conversions [degC].
-        T_ref_comb_degreeC: Reference temperature for heating value calculation [degC].
+        viscosity_method: Viscosity calculation method; defaults to density-dependent LBC.
+        T_ref_dens_degreeC: Reference temperature for standard density and volume conversions [degC];
+            default standard_conditions.STANDARD_TEMPERATURE (0 degC), the reference of the pipe law.
+        T_ref_comb_degreeC: Reference temperature for heating value calculation [degC];
+            default standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC (25 degC).
+        p_ref_dens_Pa: Reference pressure for standard density and volume conversions [Pa];
+            default standard_conditions.STANDARD_PRESSURE (1.01325 bar).
+
+    The mixture records the three reference values it was calculated with
+    (see reference_conditions), so that recalculating it keeps them even if
+    the standard conditions are changed later.
     """
+    _check_gas_state(pressure, temperature)
+    if T_ref_dens_degreeC is None:
+        T_ref_dens_degreeC = standard_conditions.STANDARD_TEMPERATURE - zero_Celsius
+    if T_ref_comb_degreeC is None:
+        T_ref_comb_degreeC = standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC
+    if p_ref_dens_Pa is None:
+        p_ref_dens_Pa = standard_conditions.STANDARD_PRESSURE
+    p_st = p_ref_dens_Pa
     if method != "GERG-2008":
         raise NotImplementedError(f"Gas mixture method {method!r} is not supported.")
 
@@ -100,6 +129,7 @@ def calculate_gas_mixture(
         pressure,
         eos_composition,
         _viscosity_method(viscosity_method),
+        density=eos_mixture.rho,
     )
     lhv_molar, hhv_molar = CalculateHeatingValuesMolar_numba(
         eos_composition,
@@ -110,7 +140,7 @@ def calculate_gas_mixture(
         1.0
         / eos_mixture.P
         / 1000.0
-        * atm
+        * p_st
         / ref_temp_props_K
         * eos_mixture.T
         * eos_mixture.Z
@@ -120,7 +150,7 @@ def calculate_gas_mixture(
         * eos_mixture.T
         / eos_mixture.P
         / 1e3
-        * atm
+        * p_st
         / ref_temp_props_K
         * eos_mixture.Z
     )
@@ -145,6 +175,7 @@ def calculate_gas_mixture(
         R_specific=eos_mixture.R_specific,
         HHV_J_per_m3=hhv_j_per_m3,
         HHV_J_per_sm3=hhv_j_per_m3 * heating_value_sm3_factor,
+        WI_J_per_sm3=hhv_j_per_m3 * heating_value_sm3_factor / math.sqrt(eos_mixture.SG),
         HHV_J_per_kg=hhv_molar / eos_mixture.MolarMass * 1e3,
         LHV_J_per_m3=lhv_j_per_m3,
         LHV_J_per_sm3=lhv_j_per_m3 * heating_value_sm3_factor,
@@ -158,12 +189,62 @@ def calculate_gas_mixture(
         Cv=eos_mixture.Cv,
         T_ref_dens_degreeC=T_ref_dens_degreeC,
         T_ref_comb_degreeC=T_ref_comb_degreeC,
+        p_ref_dens_Pa=p_ref_dens_Pa,
+        evaluated_state=(pressure, temperature, eos_composition.copy()),
     )
 
 
+def properties_are_current(
+    gas_mixture: GasMixture,
+    pressure: float,
+    temperature: float,
+    eos_composition: np.ndarray,
+    pressure_rtol: float = 0.0,
+    composition_atol: float = 0.0,
+) -> bool:
+    """Whether the mixture's properties are within the given limits of those at
+    the requested state: pressure within ``pressure_rtol`` (relative),
+    temperature equal, and every mole fraction within ``composition_atol``."""
+    state = gas_mixture.evaluated_state
+    if state is None:
+        return False
+    p0, t0, c0 = state
+    return (
+        temperature == t0
+        and abs(pressure - p0) <= pressure_rtol * abs(p0)
+        and float(np.max(np.abs(np.asarray(eos_composition) - c0))) <= composition_atol
+    )
+
+
+def _check_gas_state(pressure, temperature):
+    """Reject states the EOS cannot evaluate, instead of returning meaningless
+    properties (a negative pressure gave Z = 1 and density 0, NaN propagated,
+    zero divided by zero)."""
+    if pressure is None or temperature is None:
+        # Missing input, not a state reached by an iteration (Node falls back
+        # to a default state on this).
+        raise TypeError(f"Gas state needs pressure and temperature, got p={pressure!r}, T={temperature!r}.")
+    if not (math.isfinite(pressure) and pressure > 0 and math.isfinite(temperature) and temperature > 0):
+        raise GasStateError(
+            f"Gas state outside the equation of state's domain: p={pressure!r} Pa, T={temperature!r} K "
+            "(both must be finite and positive)."
+        )
+
+
+def reference_conditions(gas_mixture: GasMixture) -> dict:
+    """Reference arguments of ``calculate_gas_mixture`` (density and combustion
+    temperatures, standard pressure) that reproduce those ``gas_mixture`` was
+    calculated with."""
+    return {
+        "T_ref_dens_degreeC": gas_mixture.T_ref_dens_degreeC,
+        "T_ref_comb_degreeC": gas_mixture.T_ref_comb_degreeC,
+        "p_ref_dens_Pa": gas_mixture.p_ref_dens_Pa,
+    }
+
+
 def reference_temperatures(gas_mixture: GasMixture) -> dict:
-    """Reference-temperature arguments of ``calculate_gas_mixture`` that
-    reproduce those ``gas_mixture`` was calculated with."""
+    """The two reference temperatures of ``gas_mixture``; see reference_conditions,
+    which also includes the standard pressure."""
     return {
         "T_ref_dens_degreeC": gas_mixture.T_ref_dens_degreeC,
         "T_ref_comb_degreeC": gas_mixture.T_ref_comb_degreeC,
@@ -197,20 +278,22 @@ def update_gas_mixture(gas_mixture: GasMixture):
         composition=gas_mixture.eos_composition,
         method=gas_mixture.method,
         viscosity_method=gas_mixture.viscosity_method,
-        **reference_temperatures(gas_mixture),
+        **reference_conditions(gas_mixture),
     )
     for field in (
         "composition", "eos_composition", "compressibility", "specific_gravity",
         "molar_mass", "density", "standard_density", "joule_thomson_coefficient",
         "viscosity", "heat_capacity_constant_pressure", "R_specific",
-        "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg",
+        "HHV_J_per_m3", "HHV_J_per_sm3", "HHV_J_per_kg", "WI_J_per_sm3",
         "LHV_J_per_m3", "LHV_J_per_sm3", "LHV_J_per_kg",
-        "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv",
+        "Z", "SG", "MolarMass", "rho", "JT", "Cp", "Cv", "evaluated_state",
     ):
         setattr(gas_mixture, field, getattr(updated, field))
 
 
 def _viscosity_method(method: str) -> ViscosityMethod:
+    if method == "LBC":
+        return ViscosityMethod.LBC
     if method == "Herning-Zipperer":
         return ViscosityMethod.HERNING_ZIPPERER
     if method == "Lucas":

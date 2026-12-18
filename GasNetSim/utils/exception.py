@@ -16,3 +16,11 @@ class FileNameError(Exception):
 
 class ZeroFlowError(Exception):
     pass
+
+
+class GasStateError(ValueError):
+    """A gas state outside the equation of state's domain: pressure or
+    temperature not finite or not positive. During an iteration this marks an
+    iterate that left the physical region (e.g. a negative pressure); in a time
+    series the step then counts as not converged."""
+    pass

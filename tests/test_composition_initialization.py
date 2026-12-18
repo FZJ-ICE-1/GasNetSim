@@ -41,14 +41,17 @@ def _build_two_node_network(**network_kwargs):
     return network, source, demand
 
 
-def test_pressure_problem_initial_state_seeds_demand_composition():
+def test_pressure_problem_evaluation_tracks_demand_composition():
+    # Every evaluation tracks composition from the start-of-step state, so the
+    # demand node holds the source gas once the residual has been evaluated
+    # (initial_state no longer seeds compositions in a separate pass).
     network, source, demand = _build_two_node_network()
 
     fallback_composition = array(demand.gas_mixture.eos_composition, copy=True)
     source_composition = array(source.gas_mixture.eos_composition, copy=True)
 
     problem = PressureProblem(network, tracking_method="simple_mixing")
-    problem.initial_state()
+    problem.residual(problem.initial_state())
 
     seeded_composition = array(network.nodes[2].gas_mixture.eos_composition, copy=True)
 

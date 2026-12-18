@@ -68,25 +68,20 @@ class LBCViscosityCalculator(ViscosityCalculator):
 
     def _calculate_reduced_density(self, props: ViscosityState) -> float:
         molar_density = props.density / (props.M_mix / 1000)
-        critical_volume_mix = 0.0
-
-        for i in range(len(props.composition)):
-            if props.composition[i] > 0:
-                critical_volume_mix += props.composition[i] / VISCOSITY_COMPONENT_PROPERTIES[i, 3]
-
-        if critical_volume_mix > 0:
-            critical_volume_mix = 1.0 / critical_volume_mix
-
-        return critical_volume_mix * molar_density
+        # LBC uses Kay's mole-fraction average of critical molar volumes.
+        return props.Vc_mix * molar_density
 
     def _calculate_xi_parameter(self, props: ViscosityState) -> float:
         u_eta = 0.0001
         u_M = 1.0
         u_T = 1.0
         u_P = 0.101325
+        critical_pressure_mix = np.dot(
+            props.composition, VISCOSITY_COMPONENT_PROPERTIES[:, 2]
+        )
         return (
             u_eta
             * (props.M_mix / u_M) ** 0.5
             * (props.Tc_mix / u_T) ** (-1 / 6)
-            * (props.Pc_mix / 1e6 / u_P) ** (2 / 3)
+            * (critical_pressure_mix / 1e6 / u_P) ** (2 / 3)
         )
