@@ -20,7 +20,8 @@ from collections import OrderedDict
 # from .utils.gas_mixture.heating_value import *
 from .gas_mixture.gas_mixture import (
     calculate_gas_mixture,
-    reference_temperatures,
+    properties_are_current,
+    reference_conditions,
     sync_composition_from_eos,
     update_gas_mixture,
 )
@@ -42,6 +43,75 @@ from .utils.initialization_strategies import INITIALIZATION_STRATEGIES
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Rules for the gas a pipe delivers per batch-tracking step (Network.simulation).
+BATCH_OUTFLOW_RULES = ("end_of_step", "time_averaged")
+# Option values Network.simulation accepts (check_simulation_options).
+TRACKING_METHODS = ("simple_mixing", "no_mixing", "batch_tracking")
+FORMULATIONS = ("pressure", "pressure_flow")
+COUPLING_STRATEGIES = ("direct", "staggered", "outer_picard")
+
+
+def check_simulation_options(
+    tracking_method="simple_mixing",
+    coupling_strategy="direct",
+    formulation=None,
+    batch_outflow=None,
+    problem=None,
+    coupling_max_iter=20,
+):
+    """Raise ValueError for an option value Network.simulation does not accept.
+
+    Network.simulation calls it before solving; callers such as
+    run_time_series call it before their time loop, so that a configuration
+    error is reported as such and not as a failed time step.
+    """
+    if batch_outflow is not None and batch_outflow not in BATCH_OUTFLOW_RULES:
+        raise ValueError(
+            f"Unknown batch_outflow {batch_outflow!r}; choose from {BATCH_OUTFLOW_RULES}."
+        )
+    if coupling_strategy not in COUPLING_STRATEGIES:
+        raise ValueError(
+            f"Unknown coupling_strategy: {coupling_strategy!r}. "
+            "Available: ['direct', 'staggered']"
+        )
+    if formulation is not None and formulation not in FORMULATIONS:
+        raise ValueError(
+            f"Unknown formulation {formulation!r}; choose from {sorted(FORMULATIONS)}."
+        )
+    if coupling_strategy != "direct":
+        if formulation not in (None, "pressure"):
+            raise ValueError(
+                "The staggered strategy supports only formulation='pressure'."
+            )
+        if problem is not None:
+            raise ValueError(
+                "Custom problem instances are only supported with "
+                "coupling_strategy='direct'."
+            )
+        if coupling_max_iter < 1:
+            raise ValueError("coupling_max_iter must be at least 1.")
+    if problem is None and tracking_method not in TRACKING_METHODS:
+        raise ValueError(
+            f"Unknown tracking method: {tracking_method!r}; choose from {TRACKING_METHODS}."
+        )
+
+
+def _ordered_by_id(components, strict=False):
+    """A dict of the components in ascending ID (key) order; None stays None.
+
+    With ``strict`` the IDs must be sortable (the simulation numbers nodes by
+    sorted ID). Otherwise components whose IDs cannot be compared keep their
+    order.
+    """
+    if components is None:
+        return None
+    try:
+        return dict(sorted(components.items(), key=lambda item: item[0]))
+    except TypeError:
+        if strict:
+            raise
+        return dict(components)
 
 
 class Network:
@@ -69,12 +139,19 @@ class Network:
         :param nodes:
         :param pipelines:
         """
-        self.nodes = nodes
-        self.pipelines = pipelines
-        self.compressors = compressors
-        self.resistances = resistances
-        self.linear_resistances = linear_resistances
-        self.shortpipes = shortpipes
+        # Nodes are numbered in the simulation by ascending ID (see
+        # _create_index_mappings), and vectors over nodes are built by iterating
+        # over self.nodes. Store the nodes in that order, so that iteration order
+        # and simulation index agree whatever order the caller used; otherwise
+        # data of different nodes is exchanged. Connections are numbered in
+        # iteration order, so their order only affects the numbering; they are
+        # sorted too, so that results do not depend on the input order at all.
+        self.nodes = _ordered_by_id(nodes, strict=True)
+        self.pipelines = _ordered_by_id(pipelines)
+        self.compressors = _ordered_by_id(compressors)
+        self.resistances = _ordered_by_id(resistances)
+        self.linear_resistances = _ordered_by_id(linear_resistances)
+        self.shortpipes = _ordered_by_id(shortpipes)
         
         # Create index mapping for all components
         self._create_index_mappings()
@@ -85,11 +162,16 @@ class Network:
         self.reference_nodes = self.find_reference_nodes()
         self.non_junction_nodes = self.find_non_junction_nodes()
         self.junction_nodes = self.find_junction_nodes()
+        self.apply_zero_flow_smoothing()
         self.run_initialization = run_initialization
         self.pressure_prev = pressure_prev
         self.run_composition_initialization = run_composition_initialization
         self.initialization_strategy = initialization_strategy
         self.initialization_kwargs = initialization_kwargs or {}
+        self.last_solve_result = None
+        # Gas a pipe delivers to its downstream node per batch-tracking step;
+        # see simulation(batch_outflow=...).
+        self.batch_outflow = "end_of_step"
 
         if base_composition is not None:
             self.base_composition = base_composition
@@ -152,6 +234,26 @@ class Network:
         """
         return len(self.nodes)
     
+    def zero_flow_reference_pressure(self):
+        """Pressure [Pa] that sets the pipes' zero-flow smoothing: the largest
+        reference-node pressure, else the largest known nodal pressure."""
+        reference = [self.nodes[n].pressure for n in getattr(self, "reference_nodes", None) or []
+                     if self.nodes[n].pressure]
+        known = reference or [node.pressure for node in self.nodes.values() if node.pressure]
+        if not known:
+            raise ValueError("No nodal pressure to set the zero-flow smoothing from.")
+        return max(abs(p) for p in known)
+
+    def apply_zero_flow_smoothing(self):
+        """Set every pipeline's zero-flow smoothing parameter from the network's
+        reference pressure (see pipeline.ZERO_FLOW_SMOOTHING_RELATIVE). Called on
+        construction and at the start of each solve, so it is fixed during one."""
+        if not self.pipelines:
+            return
+        delta = zero_flow_smoothing_pa2(self.zero_flow_reference_pressure())
+        for pipe in self.pipelines.values():
+            pipe.zero_flow_smoothing_pa2 = delta
+
     def _create_connection_mappings(self):
         """
         Create index mappings for connections after all edge components are combined.
@@ -452,12 +554,18 @@ class Network:
         tracking_method="simple_mixing",
         time_step=3600,
         cached_batch_information=None,
+        start_compositions=None,
     ):
         """
         Seed nodal compositions by one topological propagation pass over the
         initial flow-direction DAG. Skipped when
         ``run_composition_initialization`` is False or when the network has no
         connections.
+
+        ``start_compositions`` ({node_id: EOS composition}) is the state the
+        pass starts from; by default the current nodal compositions. A caller
+        that repeats the pass within one time step (StaggeredStrategy) passes
+        the start-of-step state, so that each pass does not build on the last.
         """
         if not self.run_composition_initialization:
             return None
@@ -486,6 +594,7 @@ class Network:
             tracking_method=tracking_method,
             time_step=time_step,
             cached_batch_information=cached_batch_information,
+            start_compositions=start_compositions,
         )
         nodal_composition = tracker.update()
 
@@ -695,10 +804,6 @@ class Network:
                     jacobian_mat[j][i] -= total_derivative_out
                 else:
                     # Standard pipeline/resistance handling
-                    slope_corr = connection.calc_pipe_slope_correction()
-                    p1 = connection.inlet.pressure
-                    p2 = connection.outlet.pressure
-                    tmp = (abs(p1**2 - p2**2 - slope_corr)) ** (-0.5)
 
                     if i not in non_junction_nodes_sim_indices and j not in non_junction_nodes_sim_indices:
                         jacobian_mat[i][j] += connection.flow_rate_first_order_derivative(
@@ -758,20 +863,37 @@ class Network:
     def calculate_nodal_inflow_composition(self):
         pass
 
-    def update_node_parameters(self, pressure, flow, temperature):
+    def update_node_parameters(self, pressure, flow, temperature,
+                               pressure_rtol=0.0, composition_atol=0.0):
+        """Set nodal pressures and flows and recompute the gas mixtures.
+
+        A node whose pressure (relative) and composition (absolute mole
+        fraction) differ from those its gas mixture was computed at by no more
+        than ``pressure_rtol`` and ``composition_atol`` keeps its mixture: the
+        EOS evaluation is the most expensive part of a solver iteration. Its
+        composition is then reset to the one the properties belong to. With
+        the default of zero, only an exactly unchanged state is skipped.
+        """
         for i in range(len(flow)):
             node_id = self.simulation_node_index_to_node_id(i)
-            self.nodes[node_id].pressure = pressure[i]
-            self.nodes[node_id].volumetric_flow = flow[i]
-            gas_mixture = self.nodes[node_id].gas_mixture
-            self.nodes[node_id].gas_mixture = calculate_gas_mixture(
-                pressure=self.nodes[node_id].pressure,
-                temperature=self.nodes[node_id].temperature,
-                composition=gas_mixture.eos_composition,
-                method=gas_mixture.method,
-                viscosity_method=gas_mixture.viscosity_method,
-                **reference_temperatures(gas_mixture),
-            )
+            node = self.nodes[node_id]
+            node.pressure = pressure[i]
+            node.volumetric_flow = flow[i]
+            gas_mixture = node.gas_mixture
+            if properties_are_current(
+                gas_mixture, node.pressure, node.temperature,
+                gas_mixture.eos_composition, pressure_rtol, composition_atol,
+            ):
+                gas_mixture.eos_composition = gas_mixture.evaluated_state[2].copy()
+            else:
+                node.gas_mixture = calculate_gas_mixture(
+                    pressure=node.pressure,
+                    temperature=node.temperature,
+                    composition=gas_mixture.eos_composition,
+                    method=gas_mixture.method,
+                    viscosity_method=gas_mixture.viscosity_method,
+                    **reference_conditions(gas_mixture),
+                )
             # self.nodes[node_id].update_gas_mixture()
 
             if self.nodes[node_id].flow_type == "volumetric":
@@ -917,9 +1039,37 @@ class Network:
         coupling_max_iter=20,
         coupling_tol=1e-4,
         outer_pressure_tol=None,
-        composition_relaxation_factor=0.5,
+        composition_relaxation_factor=1.0,
+        formulation=None,
+        batch_outflow=None,
     ):
+        """Steady-state solve. ``formulation`` selects the unknowns for the
+        direct strategy: "pressure_flow" (nodal pressures and pipe flows) or
+        "pressure" (nodal pressures). None (default) uses "pressure_flow" where
+        it is supported (pipelines only, no CUDA or sparse matrix) and
+        "pressure" otherwise; the staggered strategy always uses "pressure".
+
+        ``batch_outflow`` (batch tracking only) sets the gas a pipe delivers to
+        its downstream node in a time step, and is kept on the network
+        (``self.batch_outflow``) for later solves:
+        "end_of_step" (default) - the gas at the discharge end after the step,
+        i.e. the last batch that crossed it; "time_averaged" - the
+        length-weighted mean of all gas that crossed it during the step
+        (``averaged_batch_outflow``), which counts every batch that leaves and
+        is continuous in the flow. Only the delivered gas differs; the batches
+        retained in the pipe are the same. None keeps the current setting."""
         from GasNetSim.simulation.strategies import DirectStrategy, StaggeredStrategy
+
+        check_simulation_options(
+            tracking_method=tracking_method,
+            coupling_strategy=coupling_strategy,
+            formulation=formulation,
+            batch_outflow=batch_outflow,
+            problem=problem,
+            coupling_max_iter=coupling_max_iter,
+        )
+        if batch_outflow is not None:
+            self.batch_outflow = batch_outflow
 
         common = dict(
             max_iter=max_iter,
@@ -932,25 +1082,14 @@ class Network:
         )
 
         if coupling_strategy == "direct":
-            return DirectStrategy(problem=problem, solver=solver).solve(
+            return DirectStrategy(problem=problem, solver=solver, formulation=formulation).solve(
                 self, **common
             )
 
-        if coupling_strategy in ("staggered", "outer_picard"):
-            if problem is not None:
-                raise ValueError(
-                    "Custom problem instances are only supported with "
-                    "coupling_strategy='direct'."
-                )
-            return StaggeredStrategy(
-                solver=solver,
-                coupling_max_iter=coupling_max_iter,
-                coupling_tol=coupling_tol,
-                outer_pressure_tol=outer_pressure_tol,
-                composition_relaxation_factor=composition_relaxation_factor,
-            ).solve(self, **common)
-
-        raise ValueError(
-            f"Unknown coupling_strategy: {coupling_strategy!r}. "
-            "Available: ['direct', 'staggered']"
-        )
+        return StaggeredStrategy(
+            solver=solver,
+            coupling_max_iter=coupling_max_iter,
+            coupling_tol=coupling_tol,
+            outer_pressure_tol=outer_pressure_tol,
+            composition_relaxation_factor=composition_relaxation_factor,
+        ).solve(self, **common)

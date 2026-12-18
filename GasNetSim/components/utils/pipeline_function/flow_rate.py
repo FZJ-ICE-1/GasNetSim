@@ -120,33 +120,32 @@ def mass_flow_rate_first_order_derivative(rho_standard, q_first_order_derivative
     return rho_standard * q_first_order_derivative
 
 
-def calculate_stable_flow_rate(connection, tol=0.001, max_iter=5):
+def calculate_stable_flow_rate(connection, rtol=1e-12, max_iter=100):
     """
-    Repeatedly calculates the flow rate until the change between
-    consecutive results is smaller than the specified tolerance.
+    Flow rate consistent with the friction factor it implies.
+
+    The friction factor depends on the Reynolds number and hence on the flow;
+    ``calc_flow_rate`` evaluates it at the connection's current ``flow_rate``.
+    Repeating the evaluation is a fixed-point iteration that contracts quickly
+    (turbulent friction factors vary weakly with Re; the laminar law halves the
+    error per step). It is iterated to ``rtol`` so that the result does not
+    depend on the flow the connection held before, i.e. on the history of the
+    calculation.
 
     :param connection: The connection object that has the calc_flow_rate method.
-    :param tol: The acceptable percentage change (default is 0.1%).
-    :param max_iter: The maximum number of iterations (default is 5).
-    :return: The final stable flow rate.
+    :param rtol: Relative change at which the flow is accepted (with an
+        absolute floor of rtol * 1 sm3/s for flows near zero).
+    :param max_iter: The maximum number of iterations.
+    :return: The flow rate [sm3/s].
+    :raises RuntimeError: If the iteration does not settle.
     """
-    # Initial calculation
-    _previous_flow_rate = connection.calc_flow_rate()
-    _change = float("inf")  # Start with an infinite change to enter the loop
-
-    n_iter = 0
-
-    # Loop until the change is smaller than the tolerance
-    while _change >= tol and n_iter < max_iter:
-        _current_flow_rate = connection.calc_flow_rate()
-
-        # Calculate the change as the absolute percentage difference
-        _change = abs((_current_flow_rate - _previous_flow_rate) / _previous_flow_rate)
-
-        # Update the previous_flow_rate for the next iteration
-        _previous_flow_rate = _current_flow_rate
-
-        n_iter += 1
-
-    # Return the stable flow rate
-    return _previous_flow_rate
+    flow_rate = connection.calc_flow_rate()
+    for _ in range(max_iter):
+        new_flow_rate = connection.calc_flow_rate()
+        if abs(new_flow_rate - flow_rate) <= rtol * max(abs(new_flow_rate), 1.0):
+            return new_flow_rate
+        flow_rate = new_flow_rate
+    raise RuntimeError(
+        f"Flow rate and friction factor did not settle in {max_iter} iterations "
+        f"(last change {abs(new_flow_rate - flow_rate):.3e} sm3/s)."
+    )

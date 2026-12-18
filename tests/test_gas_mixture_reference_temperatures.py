@@ -120,3 +120,77 @@ def test_network_node_update_keeps_reference_temperatures():
         _assert_same_reference_properties(
             node.gas_mixture, _hydrogen_15c(node.pressure, node.temperature)
         )
+
+
+# The standard pressure is part of the reference state too: a mixture keeps
+# it when recalculated after the global standard conditions were changed
+# (101325 Pa -> 100000 Pa changed the standard density by 1.3 %).
+
+from GasNetSim.components.gas_mixture import standard_conditions
+from GasNetSim.components.gas_mixture.gas_mixture import reference_conditions
+
+
+@pytest.fixture
+def restore_standard_conditions():
+    saved = (standard_conditions.STANDARD_TEMPERATURE, standard_conditions.STANDARD_PRESSURE,
+             standard_conditions.COMBUSTION_REFERENCE_TEMPERATURE_DEGC)
+    yield
+    standard_conditions.set_standard_conditions(*saved)
+
+
+def test_mixture_records_and_uses_its_standard_pressure():
+    composition = OrderedDict({"hydrogen": 1.0})
+    atm_mixture = calculate_gas_mixture(50 * bar, 300.0, composition)
+    bar_mixture = calculate_gas_mixture(50 * bar, 300.0, composition, p_ref_dens_Pa=1e5)
+    assert atm_mixture.p_ref_dens_Pa == pytest.approx(101325.0)
+    assert bar_mixture.p_ref_dens_Pa == 1e5
+    # Ideal-gas standard volume: density proportional to the reference pressure.
+    assert bar_mixture.standard_density / atm_mixture.standard_density == pytest.approx(1e5 / 101325.0)
+    assert reference_conditions(bar_mixture) == {
+        "T_ref_dens_degreeC": bar_mixture.T_ref_dens_degreeC,
+        "T_ref_comb_degreeC": bar_mixture.T_ref_comb_degreeC,
+        "p_ref_dens_Pa": 1e5,
+    }
+
+
+def test_refresh_keeps_standard_pressure_after_global_change(restore_standard_conditions):
+    hydrogen = OrderedDict({"hydrogen": 1.0})
+    mixture = calculate_gas_mixture(50 * bar, 300.0, hydrogen)
+    before = calculate_gas_mixture(50 * bar, 300.0, hydrogen)
+    node = Node(node_index=1, pressure_pa=50 * bar, temperature=300.0,
+                gas_composition=hydrogen, node_type="reference")
+
+    standard_conditions.set_standard_conditions(pressure=1e5)
+
+    update_gas_mixture(mixture)
+    _assert_same_reference_properties(mixture, before)
+    assert mixture.p_ref_dens_Pa == before.p_ref_dens_Pa
+    node.update_gas_mixture()
+    _assert_same_reference_properties(node.gas_mixture, before)
+    # New mixtures use the new standard pressure.
+    assert calculate_gas_mixture(50 * bar, 300.0, hydrogen).p_ref_dens_Pa == 1e5
+
+
+def test_network_refresh_keeps_standard_pressure_after_global_change(restore_standard_conditions):
+    hydrogen = OrderedDict({"hydrogen": 1.0})
+    source = Node(node_index=1, pressure_pa=50 * bar, temperature=300.0,
+                  gas_composition=hydrogen, node_type="reference")
+    demand = Node(node_index=2, pressure_pa=49 * bar, volumetric_flow=10.0, temperature=300.0,
+                  gas_composition=hydrogen, node_type="demand")
+    pipe = Pipeline(pipeline_index=1, inlet=source, outlet=demand, diameter=0.5,
+                    length=5_000, efficiency=0.95, roughness=1e-4)
+    network = Network(nodes={1: source, 2: demand}, pipelines={1: pipe})
+    before = {n: calculate_gas_mixture(node.pressure, node.temperature, hydrogen)
+              for n, node in network.nodes.items()}
+
+    standard_conditions.set_standard_conditions(pressure=1e5)
+    # Moving the pressures off the evaluated state forces a recalculation.
+    network.update_node_parameters(
+        pressure=[50 * bar + 1.0, 49 * bar + 1.0], flow=[-10.0, 10.0], temperature=[300.0, 300.0]
+    )
+
+    for n, node in network.nodes.items():
+        expected = calculate_gas_mixture(node.pressure, node.temperature, hydrogen,
+                                         **reference_conditions(before[n]))
+        _assert_same_reference_properties(node.gas_mixture, expected)
+        assert node.gas_mixture.p_ref_dens_Pa == pytest.approx(101325.0)
