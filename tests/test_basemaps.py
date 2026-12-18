@@ -406,3 +406,29 @@ def test_default_tile_cache_location(monkeypatch, tmp_path):
     assert tile_cache_dir() == tmp_path
     monkeypatch.delenv("GASNETSIM_TILE_CACHE")
     assert tile_cache_dir().name == "tiles"
+
+
+@needs_contextily
+@pytest.mark.parametrize("source,persistent", [
+    (providers.OpenStreetMap.Mapnik, True),
+    ("https://tiles.example.invalid/{z}/{x}/{y}.png?access_token=sample-key", False),
+    (TileProvider(name="custom", attribution="test",
+                  url="https://tiles.example.invalid/{token}/{z}/{x}/{y}.png",
+                  token="sample-key"), False),
+])
+def test_tile_cache_metadata(offline, monkeypatch, tmp_path, source, persistent):
+    """Only the public OSM template can write tile URLs to persistent storage."""
+    import contextily.tile as tile
+    from GasNetSim.components.utils.basemaps import tile_request_settings
+
+    def fake_tile(tile_url, *args, **kwargs):
+        return np.zeros((2, 2, 4), dtype=np.uint8)
+
+    monkeypatch.setattr(tile, "_fetch_tile", fake_tile)
+    cache = tmp_path / "persistent"
+    monkeypatch.setenv("GASNETSIM_TILE_CACHE", str(cache))
+    with tile_request_settings(source):
+        tile.bounds2img(7.50, 51.25, 7.60, 51.30, zoom=5, ll=True, source=source)
+    records = list(cache.rglob("metadata.json"))
+    assert all(b"sample-key" not in p.read_bytes() for p in records)
+    assert bool(records) == persistent

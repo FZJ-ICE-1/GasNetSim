@@ -5,7 +5,7 @@ lakes (public domain), drawn with GeoPandas. It needs neither credentials nor
 network access. Online raster tiles remain available through the Contextily
 backend: CARTO with an API key (read from CARTO_API_KEY and only ever sent
 over HTTPS) or any provider passed explicitly, such as OpenStreetMap. Tile
-requests identify GasNetSim, and keyless tiles are cached persistently. If
+requests identify GasNetSim, and public OpenStreetMap tiles are cached persistently. If
 tiles cannot be loaded, the Natural Earth background is drawn instead.
 """
 
@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from importlib.resources import as_file, files
 from pathlib import Path
+from threading import RLock
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import geopandas as gpd
@@ -169,7 +170,7 @@ def tile_user_agent():
 
 
 def tile_cache_dir():
-    """Persistent cache for downloaded tiles of providers that need no key.
+    """Persistent cache for public OpenStreetMap tiles.
 
     GASNETSIM_TILE_CACHE if set, otherwise the user's cache directory
     (~/Library/Caches/GasNetSim/tiles on macOS, %LOCALAPPDATA%/GasNetSim/Cache/tiles
@@ -189,29 +190,31 @@ def tile_cache_dir():
     return Path(base) / "gasnetsim" / "tiles"
 
 
+# Contextily's cache metadata includes complete URLs. Custom sources may put
+# credentials anywhere in the URL, including in substituted path components.
+_PUBLIC_OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+_TILE_SETTINGS_LOCK = RLock()
+
+
 @contextmanager
 def tile_request_settings(source):
-    """Identify GasNetSim and choose the tile cache while Contextily downloads.
-
-    Contextily sends its own random User-Agent and caches tiles in a temporary
-    directory that is deleted at exit. Within this context, requests carry
-    tile_user_agent(), and tiles of keyless providers are kept in
-    tile_cache_dir(), so that they are not downloaded again. CARTO tiles stay
-    in Contextily's temporary cache: its index records the tile URLs, which
-    contain the key. Both settings are restored afterwards.
-    """
+    """Persist only public OpenStreetMap tiles. Other sources use session storage."""
     import contextily.tile as ctx_tile
 
-    previous_agent = ctx_tile.USER_AGENT
-    backend = ctx_tile.memory.store_backend
-    previous_location = backend.location
-    ctx_tile.USER_AGENT = tile_user_agent()
-    backend.location = ctx_tile.tmpdir if is_carto_basemap(source) else str(tile_cache_dir())
-    try:
-        yield
-    finally:
-        ctx_tile.USER_AGENT = previous_agent
-        backend.location = previous_location
+    url = source if isinstance(source, str) else source.get("url")
+    location = str(tile_cache_dir()) if url == _PUBLIC_OSM_URL else ctx_tile.tmpdir
+    # Contextily settings are process-wide. Serialize GasNetSim's overrides.
+    with _TILE_SETTINGS_LOCK:
+        previous_agent = ctx_tile.USER_AGENT
+        backend = ctx_tile.memory.store_backend
+        previous_location = backend.location
+        try:
+            ctx_tile.USER_AGENT = tile_user_agent()
+            backend.location = location
+            yield
+        finally:
+            ctx_tile.USER_AGENT = previous_agent
+            backend.location = previous_location
 
 
 def is_carto_basemap(source):

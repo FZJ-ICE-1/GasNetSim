@@ -121,7 +121,8 @@ when it exists; if it does not, the plot warns and uses Natural Earth.
 ## Online tiles (optional)
 
 `backend="contextily"` downloads raster tiles for the map extent from one
-tile service, requested once:
+tile service. A plot can require several tiles and Contextily may retry requests.
+GasNetSim selects the service in this order:
 
 - the source passed as `basemap_provider`, for example OpenStreetMap;
 - otherwise CARTO Positron, if `CARTO_API_KEY` is set (see below).
@@ -140,8 +141,8 @@ fig, ax = plot_network_pipeline_flow_results(
 
 Tile requests identify GasNetSim with the User-Agent
 `GasNetSim/<version> (+https://jugit.fz-juelich.de/iek-10/public/simulation/gasnetsim)`
-instead of Contextily's random one. Tiles from services that need no key are
-cached on disk, so that a figure drawn again does not download them again:
+instead of Contextily's random one. Tiles from the standard OpenStreetMap
+Mapnik URL are cached on disk, so that a figure drawn again does not download them again:
 
 | Platform | Cache directory |
 |---|---|
@@ -150,8 +151,8 @@ cached on disk, so that a figure drawn again does not download them again:
 | Windows | `%LOCALAPPDATA%\GasNetSim\Cache\tiles` |
 
 Set `GASNETSIM_TILE_CACHE` to use another directory, and delete it to clear
-the cache. CARTO tiles are not cached on disk beyond the Python session,
-because the cache index records the tile URLs, which contain the key.
+the cache. CARTO and other custom sources use Contextily's temporary session cache.
+Its index contains the full tile URLs, which may include credentials.
 GasNetSim sets Contextily's User-Agent and cache directory only while it
 downloads, and restores them afterwards.
 
