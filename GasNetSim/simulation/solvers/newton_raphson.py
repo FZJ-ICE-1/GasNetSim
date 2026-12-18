@@ -12,7 +12,7 @@ class NewtonRaphsonSolver(Solver):
 
     At each iteration:
       1. Evaluate Jacobian J(x) and residual F(x)   (one _compute call)
-      2. Solve the linear system: J dx = F
+      2. Solve the linear system: J dx = -F, with J = ∂F/∂x (Problem.jacobian)
       3. Update: x ← x + dx / underrelaxation_factor
 
     Convergence is declared when max|F(x)| ≤ tol before a step is taken.
@@ -45,7 +45,7 @@ class NewtonRaphsonSolver(Solver):
             if n_iter == max_iter:
                 break
 
-            dx = np.linalg.solve(J, r) / self.underrelaxation_factor
+            dx = np.linalg.solve(J, -r) / self.underrelaxation_factor
             x = x + dx
 
         return SolveResult(

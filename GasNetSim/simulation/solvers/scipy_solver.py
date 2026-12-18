@@ -24,36 +24,48 @@ class ScipySolver(Solver):
     **root_kwargs
         Any additional keyword arguments forwarded to scipy.optimize.root.
 
+    scipy_tol : float
+        Passed to scipy.optimize.root as ``tol``. Its meaning depends on the
+        method (for "hybr" and "lm" a relative change of x), so it is not the
+        residual tolerance and is set tight by default.
+
     Notes
     -----
-    scipy.optimize.root does not distinguish between "max residual" and
-    "function norm" tolerances consistently across methods. The `tol`
-    argument here is passed as the `tol` keyword to root(), whose exact
-    meaning is method-dependent — check scipy docs for the chosen method.
+    As for every Solver, the solve counts as converged when max|F(x)| <= tol
+    at the returned x; scipy's own success flag is reported in the message
+    only. The Jacobian passed to scipy is Problem.jacobian, i.e. dF/dx.
     """
 
-    def __init__(self, method: str = "hybr", options: dict = None, **root_kwargs):
+    def __init__(self, method: str = "hybr", options: dict = None,
+                 scipy_tol: float = 1e-12, **root_kwargs):
         self.method = method
         self.options = options or {}
+        self.scipy_tol = scipy_tol
         self.root_kwargs = root_kwargs
 
     def solve(self, residual_fn, jacobian_fn, x0, tol, max_iter):
         # Methods that use the Jacobian
         uses_jacobian = self.method in ("hybr", "lm")
+        # MINPACK hybr and df-sane count function evaluations; the other
+        # methods use maxiter. Keep caller-supplied options authoritative.
+        limit_option = "maxfev" if self.method in ("hybr", "df-sane") else "maxiter"
 
         result = optimize.root(
             residual_fn,
             x0,
             jac=jacobian_fn if uses_jacobian else None,
             method=self.method,
-            tol=tol,
-            options={"maxfev": max_iter, **self.options},
+            tol=self.scipy_tol,
+            options={limit_option: max_iter, **self.options},
             **self.root_kwargs,
         )
 
+        residual = np.asarray(residual_fn(result.x), dtype=float)
+        error = float(np.max(np.abs(residual))) if residual.size else 0.0
+        converged = bool(np.isfinite(error) and error <= tol)
         return SolveResult(
             x=result.x,
-            converged=result.success,
+            converged=converged,
             n_iter=result.nfev,
-            message=result.message,
+            message=f"max|F| = {error:.3e} (tolerance {tol:.1e}); scipy: {result.message}",
         )

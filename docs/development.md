@@ -48,17 +48,22 @@ poetry export -f requirements.txt --output requirements.txt --without-hashes
 
 ### Core Components (`GasNetSim/components/`)
 
-- **Network** (`network.py`) - Main simulation engine using sparse matrix operations, optional CUDA support
+- **Network** (`network.py`) - Main simulation engine using sparse matrix operations, optional CUDA support; stores nodes and components in ascending ID order, the order of the simulation index
 - **Node** (`node.py`) - Network nodes (demand/supply/junction) with gas composition and geographic data
-- **Pipeline** (`pipeline.py`) - Gas transmission pipelines with flow calculations and batch tracking
+- **Pipeline** (`pipeline.py`) - Gas transmission pipelines with flow calculations and batch tracking; the pipe law is smoothed at zero flow on a scale proportional to the network's reference pressure (`ZERO_FLOW_SMOOTHING_RELATIVE`)
 - **Gas Mixture** (`gas_mixture/`) - Advanced property calculations via GERG-2008 equation of state
   - GERG-2008 implementation with Numba optimization for performance
-  - Viscosity methods (Herning-Zipperer, Lucas)
+  - Viscosity methods (Lohrenz-Bray-Clark, the default; Herning-Zipperer; Lucas)
+  - Reference (standard) conditions in `gas_mixture/standard_conditions.py`, shared by gas mixtures and the pipe law; each mixture records the ones it was calculated with (`reference_conditions()`)
+  - States outside the EOS domain (non-positive or non-finite pressure or temperature) raise `GasStateError`
   - Heating value calculations
 - **Utils** (`utils/`) - Network creation from CSV, CUDA support, plotting functions
 
 ### Simulation Engine (`simulation/`)
 - **Time Series** (`timeseries.py`) - Dynamic simulations with profile-based demand modeling
+- **Formulations** (`formulations/`) - Pressure-flow (default for pipeline-only networks) and nodal pressure problems, composition tracking
+- **Strategies** (`strategies/`) - Direct and staggered coupling of hydraulics and composition
+- **Results** (`results.py`) - Array-based time-series results labelled with node and pipeline IDs, chunked output in Excel, CSV, JSON, HDF5, npz or Parquet
 
 ### Key Dependencies
 - **Scientific**: NumPy, SciPy, Pandas, Matplotlib

@@ -10,7 +10,6 @@
 # **********************************************************************************************************************
 
 import logging
-import os
 from pathlib import Path
 
 from numpy.testing import assert_almost_equal, assert_allclose
@@ -21,22 +20,10 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def find_git_root(path):
-    """
-    Find the root path of the Git repository starting from the given path.
-
-    Args:
-    - path: The starting directory path to search from.
-
-    Returns:
-    - The root path of the Git repository or None if not found.
-    """
-    # Traverse up the directory tree until finding the .git folder
-    while path != "/":
-        if os.path.isdir(os.path.join(path, ".git")):
-            return path
-        path = os.path.dirname(path)
-    return None
+# Example networks live next to the tests in the repository. Locate them from
+# this file rather than from the working directory and a ".git" directory,
+# which is a file in git worktrees and submodules.
+EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 
 
 def test_network_volume_flow_rate_balance():
@@ -46,11 +33,7 @@ def test_network_volume_flow_rate_balance():
     of volume flow rates.
     """
 
-    # Find the current absolute path
-    test_directory_path = os.path.abspath(os.getcwd())
-    # Find the root path of the Git repository
-    root_path = find_git_root(test_directory_path)
-    new_path = os.path.join(root_path, "examples", "Irish13")
+    new_path = EXAMPLES_DIR / "Irish13"
 
     # Create a network instance with Irish13
     # Initialize the network with nodes and connections from a CSV file in the current directory
@@ -125,11 +108,7 @@ def test_network_energy_flow_balance():
     Test to ensure the energy flow balance within a network.
     Calculates the energy flowing in and out of each node in the network to verify energy conservation.
     """
-    # Find the current absolute path
-    test_directory_path = os.path.abspath(os.getcwd())
-    # Find the root path of the Git repository
-    root_path = find_git_root(test_directory_path)
-    new_path = os.path.join(root_path, "examples", "Irish13")
+    new_path = EXAMPLES_DIR / "Irish13"
 
     # Create a network instance with Irish13
     # Initialize the network with nodes and connections from a CSV file in the current directory
@@ -188,11 +167,7 @@ def test_network_composition_balance():
     Test to ensure the accuracy of gas composition within a network simulation.
     Calculates the total volumetric flow rate and component wise flow rate to verify the composition balance.
     """
-    # Find the current absolute path
-    test_directory_path = os.path.abspath(os.getcwd())
-    # Find the root path of the Git repository
-    root_path = find_git_root(test_directory_path)
-    new_path = os.path.join(root_path, "examples", "Irish13")
+    new_path = EXAMPLES_DIR / "Irish13"
 
     # Create a network instance with Irish13
     # Initialize the network with nodes and connections from a CSV file in the current directory
