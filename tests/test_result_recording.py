@@ -165,7 +165,8 @@ def test_batch_cells_round_trip_as_plain_numbers(tmp_path, fmt, key):
     if fmt == "csv":
         df = pd.read_csv(tmp_path / "run" / f"{sheet}.csv", index_col=0)
     else:
-        df = pd.read_excel(paths[0], sheet_name=sheet, index_col=0)
+        excel_sheet = "Pipeline Batch H2 Fraction" if key == "pipeline_batch_hydrogen_fraction" else sheet
+        df = pd.read_excel(paths[0], sheet_name=excel_sheet, index_col=0)
     cells = df["pipeline_17"]
     # Preserve the short NumPy 1 spelling of float32 values in text cells.
     assert cells.iloc[0] == "[0.125, 0.1, 1e-08]"
@@ -175,3 +176,36 @@ def test_batch_cells_round_trip_as_plain_numbers(tmp_path, fmt, key):
     assert json.loads(cells.iloc[1]) == []
     assert pd.isna(cells.iloc[2])
     assert isinstance(batch[0], np.float64) and isinstance(batch[1], np.float32)
+
+
+def test_excel_pipeline_fraction_sheets(tmp_path):
+    from GasNetSim.simulation.timeseries import save_time_series_results_to_file
+
+    rows = {
+        "pipeline_ids": [17],
+        "pipeline_batch_hydrogen_fraction": [[[0.125, 0.25]]],
+        "pipeline_outflow_hydrogen_fraction": [[0.375]],
+    }
+    name = str(tmp_path / "run")
+    paths = save_time_series_results_to_file(rows, [0], "excel", name)
+    sheets = pd.read_excel(paths[0], sheet_name=None, index_col=0)
+    assert set(sheets) == {"Converged", "Pipeline Batch H2 Fraction", "Pipeline Outflow H2 Fraction"}
+    assert sheets["Pipeline Batch H2 Fraction"].at[0, "pipeline_17"] == "[0.125, 0.25]"
+    assert sheets["Pipeline Outflow H2 Fraction"].at[0, "pipeline_17"] == 0.375
+    save_time_series_results_to_file(rows, [0], "csv", name)
+    assert (Path(name) / "Pipeline Batch Hydrogen Fraction.csv").exists()
+    assert (Path(name) / "Pipeline Outflow Hydrogen Fraction.csv").exists()
+
+
+def test_save_to_excel_uses_same_sheet_names(tmp_path):
+    from GasNetSim.simulation.timeseries import save_to_excel
+
+    frame = pd.DataFrame({"pipeline_17": [0.125]})
+    name = str(tmp_path / "results")
+    save_to_excel({"Pipeline Batch Hydrogen Fraction": frame,
+                   "Pipeline Outflow Hydrogen Fraction": frame}, name)
+    with pd.ExcelFile(name + ".xlsx") as book:
+        assert book.sheet_names == ["Pipeline Batch H2 Fraction", "Pipeline Outflow H2 Fraction"]
+    with pytest.raises(ValueError, match="Duplicate Excel"):
+        save_to_excel({"Pipeline Batch Hydrogen Fraction": frame,
+                       "Pipeline Batch H2 Fraction": frame}, name)
