@@ -63,7 +63,7 @@ The project is released under the terms of the [MPL 2.0](https://mozilla.org/MPL
 - `shapely` >= 2.0.6
 - `geopandas` >= 1.0.1
 - `networkx` == 3.2.1
-- `pyarrow` >= 17.0.0
+- `pyarrow` >= 17.0.0, < 26
 - `openpyxl` >= 3.1.5
 - `cartopy` >= 0.24.1 (Python >= 3.10 only)
 - `contextily` >= 1.6.2
