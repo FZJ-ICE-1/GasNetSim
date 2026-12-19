@@ -136,6 +136,12 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
     """
     Read compressors from a CSV file and create Compressor objects.
 
+    Required columns: compressor_index, inlet, outlet. Optional columns, with
+    the default for a missing column or an empty cell: compression_ratio
+    (1.1), efficiency (0.85), thermodynamic_process ("isentropic"), drive
+    ("electric"), power_model ("real_gas_exact") and drive_efficiency (none:
+    drive input power then cannot be calculated).
+
     :param path_to_file: Path to the CSV file containing compressor information.
     :param network_nodes: Dictionary of existing network nodes.
     :return: A dictionary of compressor indices to Compressor objects.
@@ -174,6 +180,10 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
             efficiency = float(value(row, "efficiency", 0.85))
             thermodynamic_process = value(row, "thermodynamic_process", "isentropic")
             drive = value(row, "drive", "electric")
+            power_model = value(row, "power_model", "real_gas_exact")
+            drive_efficiency = value(row, "drive_efficiency", None)
+            if drive_efficiency is not None:
+                drive_efficiency = float(drive_efficiency)
         except (TypeError, ValueError) as e:
             raise ValueError(f"Invalid compressor in {where}: {e}") from e
         for role, node_index in (("inlet", inlet_index), ("outlet", outlet_index)):
@@ -207,6 +217,8 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
                 efficiency=efficiency,
                 thermodynamic_process=thermodynamic_process,
                 drive=drive,
+                power_model=power_model,
+                drive_efficiency=drive_efficiency,
             )
         except ValueError as e:
             raise ValueError(f"Compressor {compressor_index} in {where}: {e}") from e

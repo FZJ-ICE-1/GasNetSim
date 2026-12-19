@@ -152,6 +152,10 @@ class DirectStrategy(Strategy):
                 f"({compressor.flow_rate:.4g} sm3/s from node "
                 f"{compressor.inlet_index} to {compressor.outlet_index})."
             )
+        # Energy reporting then accepts the same small negative flows as
+        # forward flow (reported as no flow) instead of rejecting them.
+        for compressor in (getattr(network, "compressors", None) or {}).values():
+            compressor.reverse_flow_tolerance = tol
         # With instantaneous mixing every node must hold the mix of its inflows.
         # The tracker cannot order a state whose flow directions form a loop
         # and then keeps an earlier order, so check the returned state itself.
