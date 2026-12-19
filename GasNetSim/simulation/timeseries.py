@@ -175,7 +175,7 @@ def check_time_series_options(network, **simulation_options):
     check_simulation_options(**{
         key: simulation_options[key]
         for key in ("tracking_method", "coupling_strategy", "formulation",
-                    "batch_outflow", "problem", "coupling_max_iter")
+                    "batch_outflow", "problem", "coupling_max_iter", "solver", "sparse_matrix")
         if key in simulation_options
     })
     if (simulation_options.get("formulation") == "pressure_flow"

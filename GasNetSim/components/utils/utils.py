@@ -65,6 +65,11 @@ def levenberg_marquardt_damping_factor(m, s, b):
 def delete_matrix_rows_and_columns(matrix, to_remove, use_cuda=False):
     new_matrix = matrix
 
+    if sparse.issparse(matrix):
+        # np.delete does not apply to SciPy sparse matrices: keep the rest.
+        keep_rows = np.delete(np.arange(matrix.shape[0]), to_remove)
+        keep_cols = np.delete(np.arange(matrix.shape[1]), to_remove)
+        return matrix.tocsr()[keep_rows][:, keep_cols]
     if use_cuda:
         new_matrix = cp.delete(new_matrix, to_remove, 0)  # delete rows
         new_matrix = cp.delete(new_matrix, to_remove, 1)  # delete columns
