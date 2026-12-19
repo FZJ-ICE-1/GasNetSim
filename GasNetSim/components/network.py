@@ -99,13 +99,26 @@ def check_simulation_options(
     batch_outflow=None,
     problem=None,
     coupling_max_iter=20,
+    solver=None,
+    sparse_matrix=False,
 ):
-    """Raise ValueError for an option value Network.simulation does not accept.
+    """Reject invalid or incompatible Network.simulation options.
 
     Network.simulation calls it before solving; callers such as
     run_time_series call it before their time loop, so that a configuration
     error is reported as such and not as a failed time step.
     """
+    # An explicit problem supplies its own Jacobian. MINPACK requires
+    # a dense one, so reject this combination before starting a time series.
+    uses_sparse = sparse_matrix if problem is None else getattr(problem, "sparse_matrix", False)
+    if uses_sparse and solver is not None:
+        from GasNetSim.simulation.solvers import ScipySolver
+
+        if isinstance(solver, ScipySolver) and solver.method in ("hybr", "lm"):
+            raise NotImplementedError(
+                f"ScipySolver(method={solver.method!r}) requires a dense Jacobian. "
+                "Use sparse_matrix=False or the default Newton solver."
+            )
     if batch_outflow is not None and batch_outflow not in BATCH_OUTFLOW_RULES:
         raise ValueError(
             f"Unknown batch_outflow {batch_outflow!r}; choose from {BATCH_OUTFLOW_RULES}."
@@ -1048,8 +1061,10 @@ class Network:
         """Steady-state solve. ``formulation`` selects the unknowns for the
         direct strategy: "pressure_flow" (nodal pressures and pipe flows) or
         "pressure" (nodal pressures). None (default) uses "pressure_flow" where
-        it is supported (pipelines only, no CUDA or sparse matrix) and
-        "pressure" otherwise; the staggered strategy always uses "pressure".
+        it is supported (pipelines and compressors, dense CPU matrices) and
+        "pressure" otherwise. The staggered strategy always uses "pressure".
+        For sparse CPU Jacobians use the default Newton solver. ScipySolver
+        methods "hybr" and "lm" require a dense Jacobian.
 
         ``batch_outflow`` (batch tracking only) sets the gas a pipe delivers to
         its downstream node in a time step, and is kept on the network
@@ -1069,6 +1084,8 @@ class Network:
             batch_outflow=batch_outflow,
             problem=problem,
             coupling_max_iter=coupling_max_iter,
+            solver=solver,
+            sparse_matrix=sparse_matrix,
         )
         if batch_outflow is not None:
             self.batch_outflow = batch_outflow

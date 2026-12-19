@@ -176,3 +176,49 @@ def test_sparse_rows_and_columns_are_removed_like_dense():
     kept = delete_matrix_rows_and_columns(sparse.csr_matrix(a), [0, 3])
     assert sparse.issparse(kept)
     np.testing.assert_array_equal(kept.toarray(), delete_matrix_rows_and_columns(a, [0, 3]))
+
+
+@pytest.mark.parametrize("method", ["hybr", "lm"])
+def test_dense_scipy_methods_reject_sparse_jacobians_before_solving(method, monkeypatch):
+    from GasNetSim.simulation import timeseries
+    from GasNetSim.simulation.solvers import ScipySolver
+    from test_timeseries_failed_steps import _three_steps
+
+    net = network()
+    solver = ScipySolver(method=method)
+    with pytest.raises(NotImplementedError, match="dense Jacobian"):
+        net.simulation(sparse_matrix=True, solver=solver)
+
+    def unexpected_step(*args, **kwargs):
+        pytest.fail("invalid solver options should be rejected before the first step")
+
+    monkeypatch.setattr(timeseries, "run_snapshot", unexpected_step)
+    with pytest.raises(NotImplementedError, match="dense Jacobian"):
+        timeseries.run_time_series(
+            net, _three_steps(net), profile_type="volumetric", solver=solver,
+            sparse_matrix=True, save_to_file=False, log_errors=False,
+        )
+
+
+def test_singular_sparse_solve_fails_only_one_time_step(monkeypatch):
+    from GasNetSim.simulation import timeseries
+    from test_timeseries_failed_steps import _three_steps
+
+    net = network()
+    original = timeseries.run_snapshot
+    calls = 0
+
+    def singular_second_step(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            solve_linear_system(sparse.csr_matrix((2, 2)), np.ones(2))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(timeseries, "run_snapshot", singular_second_step)
+    results = timeseries.run_time_series(
+        net, _three_steps(net), profile_type="volumetric",
+        sparse_matrix=True, save_to_file=False, log_errors=False,
+    )
+    assert results["converged"] == [True, False, True]
+    assert np.isnan(results["nodal_pressure"][1]).all()
