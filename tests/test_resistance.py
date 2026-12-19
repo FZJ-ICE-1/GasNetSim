@@ -77,8 +77,9 @@ def test_square_law_is_unchanged_away_from_zero_flow():
     resistance = Resistance(a, b, resistance=1e3)
     c = resistance.calculate_coefficient_for_iteration()
     assert resistance.calc_flow_rate() == pytest.approx(c * math.sqrt(50e5**2 - 45e5**2), rel=1e-12)
-    a.pressure, b.pressure = 45e5, 50e5
-    assert resistance.calc_flow_rate() == pytest.approx(-c * math.sqrt(50e5**2 - 45e5**2), rel=1e-12)
+    # Reverse the element, keeping both gases at their evaluated pressures.
+    reverse = Resistance(b, a, resistance=1e3)
+    assert reverse.calc_flow_rate() == pytest.approx(-c * math.sqrt(50e5**2 - 45e5**2), rel=1e-12)
 
 
 @pytest.mark.parametrize("cls", [Resistance, LinearResistance])
@@ -204,3 +205,55 @@ def test_network_sets_one_zero_flow_smoothing_for_pipes_and_resistances():
     network = mixed_network()
     deltas = [c.zero_flow_smoothing_pa2 for c in [*network.pipelines.values(), *network.resistances.values()]]
     assert deltas == pytest.approx([1e-9 * (50e5) ** 2] * 3, rel=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_square_law_numpy_pressures_match_float(dtype):
+    # The difference of squared pressures fits in int64. Its square overflows.
+    a, b = node(1, p=50e5), node(2, p=49e5)
+    r = Resistance(a, b, 1e5)
+    q = r.calc_flow_rate()
+    slope = r.flow_rate_first_order_derivative()
+    a.pressure, b.pressure = dtype(a.pressure), dtype(b.pressure)
+    assert r.calc_flow_rate() == pytest.approx(q, rel=1e-12)
+    assert r.flow_rate_first_order_derivative() == pytest.approx(slope, rel=1e-12)
+
+
+@pytest.mark.parametrize("cls", [Resistance, LinearResistance])
+def test_unsigned_pressures_allow_reverse_flow(cls):
+    a, b = node(1, p=49e5), node(2, p=50e5)
+    r = cls(a, b, 1e5)
+    expected = r.calc_flow_rate()
+    a.pressure, b.pressure = np.uint64(a.pressure), np.uint64(b.pressure)
+    assert r.determine_flow_direction() == -1
+    assert r.calc_flow_rate() == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("cls", [Resistance, LinearResistance])
+def test_standalone_reverse_flow_uses_upstream_without_network_refresh(cls):
+    a = node(1, p=49e5, gas=METHANE)
+    b = node(2, p=50e5, gas={"hydrogen": 1.0})
+    forward = cls(b, a, 1e5)
+    reverse = cls(a, b, 1e5)
+    # A derivative can be requested before the first flow calculation.
+    assert reverse.flow_rate_first_order_derivative() == pytest.approx(
+        forward.flow_rate_first_order_derivative(is_inlet=False), rel=1e-12
+    )
+    assert reverse.calculate_stable_flow_rate() == pytest.approx(-forward.calc_flow_rate(), rel=1e-12)
+    assert reverse.gas_mixture is b.gas_mixture
+    assert reverse.calc_gas_mass_flow() == pytest.approx(-forward.calc_gas_mass_flow(), rel=1e-12)
+    a.pressure = 51e5
+    assert reverse.calc_flow_rate() > 0
+    assert reverse.gas_mixture is a.gas_mixture
+
+
+def test_linear_resistance_appears_in_dense_connection_matrix():
+    a, b = node(10, "reference", 50e5), node(42, q=1.0)
+    net = Network(nodes={42: b, 10: a}, linear_resistances={7: LinearResistance(a, b, 1e5)})
+    np.testing.assert_array_equal(net.connection_matrix, [[0, 3], [3, 0]])
+
+
+def test_explicit_pressure_flow_is_unsupported_for_resistances():
+    net = gns.create_network_from_folder(EXAMPLES / "Irish13_resistance")
+    with pytest.raises(NotImplementedError, match="Resistance"):
+        net.simulation(formulation="pressure_flow")

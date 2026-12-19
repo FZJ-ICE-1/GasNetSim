@@ -481,7 +481,8 @@ class Network:
         n_nodes = self.get_simulation_node_count()
         pipelines = self.pipelines
         compressors = self.compressors
-        resistances = self.resistances
+        # Both resistance laws represent a type-3 connection.
+        resistances = [*(self.resistances or {}).values(), *(self.linear_resistances or {}).values()]
         shortpipes = self.shortpipes
         if sparse_matrix:
             row_ind = list()
@@ -517,8 +518,8 @@ class Network:
                     connection[i][j] = 2
                     connection[j][i] = 2
 
-        if resistances is not None:
-            for resistance in resistances.values():
+        if resistances:
+            for resistance in resistances:
                 i = self.node_id_to_simulation_node_index(resistance.inlet_index)
                 j = self.node_id_to_simulation_node_index(resistance.outlet_index)
                 if sparse_matrix:

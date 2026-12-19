@@ -611,7 +611,16 @@ class _LumpedResistance:
 
     def determine_flow_direction(self):
         """1 from inlet to outlet, -1 the other way, 0 for equal pressures."""
-        return int(np.sign(self.inlet.pressure - self.outlet.pressure))
+        return int(np.sign(float(self.inlet.pressure) - float(self.outlet.pressure)))
+
+    def _coefficient_at_drive(self, drive):
+        """Use the current upstream gas even before a network has iterated.
+
+        At equal pressures use the inlet gas, i.e. the forward one-sided
+        derivative if the two gases have different coefficients.
+        """
+        self.gas_mixture = (self.inlet if drive >= 0 else self.outlet).gas_mixture
+        return self.calculate_coefficient_for_iteration()
 
     def calculate_stable_flow_rate(self):
         """Flow rate [sm3/s] at the current pressures, stored in ``flow_rate``.
@@ -663,17 +672,18 @@ class Resistance(_LumpedResistance):
         Calculate the volumetric flow rate through the resistance
         :return: Volumetric flow rate [sm3/s]
         """
-        drive = self.inlet.pressure**2 - self.outlet.pressure**2
+        # Square in floating point: d**2 easily overflows NumPy integers.
+        drive = float(self.inlet.pressure)**2 - float(self.outlet.pressure)**2
         delta = self.zero_flow_smoothing()
-        self.flow_rate = self.calculate_coefficient_for_iteration() * drive * (drive**2 + delta**2) ** -0.25
+        self.flow_rate = self._coefficient_at_drive(drive) * drive * (drive**2 + delta**2) ** -0.25
         return self.flow_rate
 
     def flow_rate_first_order_derivative(self, is_inlet=True):
         """dQ/dp_inlet (is_inlet) or -dQ/dp_outlet, both positive."""
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-        coefficient = self.calculate_coefficient_for_iteration()
+        p1 = float(self.inlet.pressure)
+        p2 = float(self.outlet.pressure)
         drive = p1**2 - p2**2
+        coefficient = self._coefficient_at_drive(drive)
         delta2 = self.zero_flow_smoothing() ** 2
         tmp = 2.0 * (drive**2 / 2.0 + delta2) / (drive**2 + delta2) ** 1.25
         return coefficient * (p1 if is_inlet else p2) * tmp
@@ -687,14 +697,15 @@ class LinearResistance(_LumpedResistance):
         Calculate the volumetric flow rate through the resistance
         :return: Volumetric flow rate [sm3/s]
         """
-        self.flow_rate = (
-            self.calculate_coefficient_for_iteration() * (self.inlet.pressure - self.outlet.pressure)
-        )
+        drive = float(self.inlet.pressure) - float(self.outlet.pressure)
+        self.flow_rate = self._coefficient_at_drive(drive) * drive
         return self.flow_rate
 
     def flow_rate_first_order_derivative(self, is_inlet=True):
         """dQ/dp_inlet (is_inlet) or -dQ/dp_outlet, both equal to c."""
-        return self.calculate_coefficient_for_iteration()
+        if self.inlet.pressure is None or self.outlet.pressure is None:
+            return self.calculate_coefficient_for_iteration()
+        return self._coefficient_at_drive(float(self.inlet.pressure) - float(self.outlet.pressure))
 
 
 class ShortPipe:
