@@ -9,8 +9,11 @@
 import math
 
 import numpy as np
+from scipy.constants import zero_Celsius
 
+from ..utils.exception import GasStateError
 from .gas_mixture import compression
+from .gas_mixture.eos.gerg2008_constants import RGERG
 from .gas_mixture.thermochemistry import CalculateHeatingValuesMolar_numba
 from .gas_mixture.eos.gerg2008_numba import MolarMassGERG_numba
 from .node import *
@@ -206,7 +209,22 @@ class Compressor:
                 )
             if q <= 0:
                 return 0.0
-            return q * self.inlet.gas_mixture.standard_density
+            gas = self.inlet.gas_mixture
+            rho = gas.standard_density
+            if not (_is_number(rho) and math.isfinite(rho) and rho > 0):
+                raise GasStateError(f"Invalid inlet standard density {rho!r} kg/sm3.")
+            # Composition tracking may have replaced x since the last property
+            # update. Use the same ideal standard-volume basis as GasMixture,
+            # without changing any stored properties during reporting.
+            state = gas.evaluated_state
+            if state is not None and not np.array_equal(state[2], gas.eos_composition):
+                x = compression.checked_composition(self._composition())
+                p_ref = gas.p_ref_dens_Pa
+                t_ref = gas.T_ref_dens_degreeC + zero_Celsius
+                if not (math.isfinite(p_ref) and p_ref > 0 and math.isfinite(t_ref) and t_ref > 0):
+                    raise GasStateError("Invalid standard conditions for the inlet gas.")
+                rho = p_ref * (MolarMassGERG_numba(x) / 1000.0) / (RGERG * t_ref)
+            return q * rho
         m = self.mass_flow_rate
         if m is None:
             return 0.0
@@ -240,6 +258,11 @@ class Compressor:
                     f"Compressor {self.compressor_index}: pressure ratio {r!r} below 1 is expansion, not compression."
                 )
             p2 = None if p1 is None else p1 * r
+        # These public settings can be changed between reports.
+        if self.thermodynamic_process not in THERMODYNAMIC_PROCESSES:
+            raise ValueError(f"Unknown thermodynamic process {self.thermodynamic_process!r}.")
+        if self.power_model not in POWER_MODELS:
+            raise ValueError(f"Unknown compressor power model {self.power_model!r}.")
         isothermal = self.thermodynamic_process == "isothermal"
 
         if self.power_model == "real_gas_exact":
@@ -264,10 +287,11 @@ class Compressor:
 
     def calculate_shaft_power(self):
         """Shaft power [MW]: mass flow * specific work / ``efficiency``."""
+        efficiency = _efficiency(self.efficiency, "Compressor efficiency")
         mass_flow = self._mass_flow()
         if mass_flow == 0:
             return 0.0
-        return mass_flow * self.calculate_specific_work() / self.efficiency / 1e6
+        return mass_flow * self.calculate_specific_work() / efficiency / 1e6
 
     def _drive_input_power(self):
         if self.drive_efficiency is None:
@@ -275,7 +299,8 @@ class Compressor:
                 f"Compressor {self.compressor_index}: set drive_efficiency to calculate "
                 "the drive's input power."
             )
-        return self.calculate_shaft_power() / self.drive_efficiency
+        efficiency = _efficiency(self.drive_efficiency, "Compressor drive_efficiency")
+        return self.calculate_shaft_power() / efficiency
 
     def calculate_electric_power(self):
         """Electric input power [MW] of an electric drive."""
@@ -305,7 +330,7 @@ class Compressor:
         """
         fuel_power = self.calculate_fuel_power()
         fuel = self.inlet.gas_mixture if fuel_gas_mixture is None else fuel_gas_mixture
-        x = np.ascontiguousarray(fuel.eos_composition, dtype=np.float64)
+        x = compression.checked_composition(fuel.eos_composition)
         lhv_molar, _ = CalculateHeatingValuesMolar_numba(x, reference_temp=fuel.T_ref_comb_degreeC)
         lhv = lhv_molar / MolarMassGERG_numba(x) * 1e3  # J/kg
         if not (math.isfinite(lhv) and lhv > 0):

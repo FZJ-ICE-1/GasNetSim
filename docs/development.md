@@ -117,8 +117,10 @@ compressor.calculate_fuel_consumption()     # kg/s of inlet gas
   - `real_gas_exact` (default): isentropic enthalpy rise, or isothermal Gibbs
     energy rise.
   - `real_gas_approx`: closed form with the inlet compressibility factor and
-    isentropic exponent; isentropic results are within 0.2 % of the exact
-    ones for pipeline gases, isothermal ones a few percent above.
+    isentropic exponent. Across the seven reference cases, the largest
+    absolute relative errors against the exact model were 0.87% for
+    isentropic and 5.65% for isothermal work. Both occurred for methane
+    compressed from 80 to 160 bar at 280 K.
   - `ideal_gas`: ideal-gas heat capacity at the inlet temperature, held
     constant; about 10 % above the exact work for natural gas at 50 bar.
 - `efficiency` is the overall compressor efficiency, reversible gas power

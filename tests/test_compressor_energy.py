@@ -424,3 +424,71 @@ def test_power_after_a_network_solve_uses_the_solved_state():
         assert power == pytest.approx(expected, rel=1e-9)
         compressor.compression_ratio *= 1.1  # a later setting, not the solved state
         assert compressor.calculate_power() == pytest.approx(power, rel=1e-12)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("efficiency", -0.8), ("efficiency", 0), ("efficiency", math.nan),
+    ("drive_efficiency", -0.35), ("drive_efficiency", 35),
+    ("drive_efficiency", math.inf), ("power_model", "real_gas_excat"),
+    ("thermodynamic_process", "isothemal"),
+])
+def test_reporting_rejects_invalid_setting_changes(name, value):
+    c = station(drive="gas_turbine", drive_efficiency=0.35)
+    with pytest.raises(ValueError):
+        setattr(c, name, value)
+        c.calculate_fuel_consumption()
+
+
+@pytest.mark.parametrize("pressure, temperature", [(101325.0, 0.0), (1e5, 15.0)])
+def test_reporting_after_in_place_inlet_change(pressure, temperature):
+    def make(gas):
+        c = station(gas, drive="gas_engine", drive_efficiency=0.4)
+        c.inlet.gas_mixture = calculate_gas_mixture(
+            5e6, 300.0, GASES[gas], p_ref_dens_Pa=pressure, T_ref_dens_degreeC=temperature,
+        )
+        return c
+
+    c, ref = make("CH4"), make("H2")
+    gas = c.inlet.gas_mixture
+    old_density = gas.standard_density
+    gas.eos_composition[:] = ref.inlet.gas_mixture.eos_composition
+    assert c.calculate_specific_work() == pytest.approx(ref.calculate_specific_work())
+    assert c.calculate_shaft_power() == pytest.approx(ref.calculate_shaft_power(), rel=1e-10)
+    assert c.calculate_fuel_consumption() == pytest.approx(ref.calculate_fuel_consumption(), rel=1e-10)
+    assert gas.standard_density == old_density  # reporting leaves the network alone
+
+
+@pytest.mark.parametrize("density", [math.nan, math.inf, 0.0, -1.0])
+def test_invalid_standard_density_cannot_produce_shaft_power(density):
+    c = station()
+    c.inlet.gas_mixture.standard_density = density
+    with pytest.raises(GasStateError):
+        c.calculate_shaft_power()
+
+
+@pytest.mark.parametrize("bad", ["negative", "sum", "length"])
+@pytest.mark.parametrize("as_fuel", [False, True])
+def test_composition_checked_for_compressed_and_fuel_gas(bad, as_fuel):
+    c = station(drive="gas_engine", drive_efficiency=0.4)
+    gas = station().inlet.gas_mixture if as_fuel else c.inlet.gas_mixture
+    if bad == "negative":
+        gas.eos_composition[:2] = [1.1, -0.1]
+    elif bad == "sum":
+        gas.eos_composition[0] = 0.9
+    else:
+        gas.eos_composition = np.append(gas.eos_composition, 0.0)
+    with pytest.raises(GasStateError):
+        if as_fuel:
+            c.calculate_fuel_consumption(gas)
+        else:
+            c.calculate_specific_work()
+
+
+def test_nondefault_solve_tolerance_reaches_power_reporting():
+    network = series()
+    network.simulation(tol=1e-5)
+    c = network.compressors[1]
+    assert c.reverse_flow_tolerance == 1e-5
+    c.flow_rate = -5e-5
+    with pytest.raises(ReverseFlowError):
+        c.calculate_shaft_power()

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import brentq
 
-from .eos.gerg2008_constants import RGERG
+from .eos.gerg2008_constants import NcGERG, RGERG
 from .eos.gerg2008_numba import (
     Alpha0GERG_numba,
     AlpharGERG_numba,
@@ -61,10 +61,21 @@ class GasState:
         return RGERG / self.molar_mass
 
 
-def _composition(x):
-    composition = np.ascontiguousarray(x, dtype=np.float64)
-    if composition.ndim != 1 or not np.all(np.isfinite(composition)) or composition.sum() <= 0:
-        raise GasStateError(f"Invalid gas composition {x!r}.")
+def checked_composition(x):
+    """Validate mole fractions before calling the fixed-size GERG kernels."""
+    try:
+        composition = np.ascontiguousarray(x, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise GasStateError("Expected numeric GERG-2008 mole fractions.") from exc
+    if (
+        composition.shape != (NcGERG,)
+        or not np.all(np.isfinite(composition))
+        or np.any(composition < 0)
+        or abs(composition.sum() - 1.0) > 1e-7  # allow float32 rounding
+    ):
+        raise GasStateError(
+            f"Expected {NcGERG} finite nonnegative GERG-2008 mole fractions summing to one."
+        )
     return composition
 
 
@@ -85,7 +96,7 @@ def gas_state(pressure, temperature, x):
             f"Gas state outside the equation of state's domain: p={pressure!r} Pa, "
             f"T={temperature!r} K (both must be finite and positive)."
         )
-    x = _composition(x)
+    x = checked_composition(x)
     ierr, herr, molar_density = DensityGERG_numba(pressure / 1000.0, temperature, x, 0)
     if ierr != 0 or not (math.isfinite(molar_density) and molar_density > 0):
         raise GasStateError(
@@ -107,8 +118,8 @@ def gas_state(pressure, temperature, x):
         cv_molar=isochoric_heat_capacity_numba(RGERG, a0, ar),
         isentropic_exponent=isentropic_exponent_numba(temperature, molar_density, RGERG, a0, ar, x),
     )
-    values = (state.Z, state.enthalpy, state.entropy, state.gibbs_energy)
-    positive = (state.density, state.cp_molar, state.cv_molar, state.isentropic_exponent)
+    values = (state.enthalpy, state.entropy, state.gibbs_energy)
+    positive = (state.Z, state.density, state.cp_molar, state.cv_molar, state.isentropic_exponent)
     if not all(math.isfinite(v) for v in values + positive) or min(positive) <= 0:
         raise GasStateError(
             f"GERG-2008 gave non-physical properties at p={pressure:.6g} Pa, "
@@ -127,7 +138,7 @@ def ideal_gas_heat_capacity(temperature, x):
     """
     if not (temperature is not None and math.isfinite(temperature) and temperature > 0):
         raise GasStateError(f"Temperature must be finite and positive, got {temperature!r} K.")
-    x = _composition(x)
+    x = checked_composition(x)
     a0 = Alpha0GERG_numba(temperature, 1.0, x)
     cp0 = (1.0 - a0[2]) * RGERG / (MolarMassGERG_numba(x) / 1000.0)
     if not (math.isfinite(cp0) and cp0 > 0):
