@@ -187,8 +187,7 @@ class PressureProblem(Problem):
         )
         if network.pipelines is not None:
             network.update_pipeline_parameters()
-        if network.resistances is not None:
-            network.update_resistance_parameters()
+        network.update_resistance_parameters()
         if network.compressors is not None:
             network.update_compressor_parameters()
 
@@ -390,8 +389,7 @@ class PressureProblem(Problem):
         network = self.network
         if network.pipelines is not None:
             network.update_pipeline_parameters()
-        if network.resistances is not None:
-            network.update_resistance_parameters()
+        network.update_resistance_parameters()
         if network.compressors is not None:
             # Gas only: compressor flows are set by the formulation
             # (_update_compressor_flows here, unknowns in PressureFlowProblem).
