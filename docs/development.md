@@ -87,6 +87,50 @@ network = gns.create_network_from_csv(Path("./"))
 network.simulation(use_cuda=False, tol=0.0001)
 ```
 
+### Compressor energy
+
+The network solve holds each compressor's outlet at `compression_ratio`
+times its inlet pressure and finds its flow. Power and fuel are reported
+afterwards, on request; the simulation does not call these methods, and they
+change nothing in the network (no fuel is withdrawn).
+
+```python
+network.simulation()
+compressor = network.compressors[1]
+compressor.drive_efficiency = 0.95          # motor: shaft power / electric power
+
+compressor.calculate_specific_work()        # J/kg, reversible
+compressor.calculate_shaft_power()          # MW
+compressor.calculate_electric_power()       # MW
+
+compressor.drive = "gas_turbine"
+compressor.drive_efficiency = 0.35          # shaft power / fuel power (LHV)
+compressor.calculate_fuel_power()           # MW
+compressor.calculate_fuel_consumption()     # kg/s of inlet gas
+```
+
+- The methods use the actual end-node pressures, the inlet node's temperature
+  and gas, and the compressor's flow (`flow_rate` in sm3/s times the inlet
+  standard density, or `mass_flow_rate` in kg/s when `flow_rate` is None).
+- `power_model` selects the reversible specific work, from GERG-2008 at the
+  inlet state:
+  - `real_gas_exact` (default): isentropic enthalpy rise, or isothermal Gibbs
+    energy rise.
+  - `real_gas_approx`: closed form with the inlet compressibility factor and
+    isentropic exponent; isentropic results are within 0.2 % of the exact
+    ones for pipeline gases, isothermal ones a few percent above.
+  - `ideal_gas`: ideal-gas heat capacity at the inlet temperature, held
+    constant; about 10 % above the exact work for natural gas at 50 bar.
+- `efficiency` is the overall compressor efficiency, reversible gas power
+  over shaft power, including mechanical losses (isentropic or isothermal
+  efficiency, by `thermodynamic_process`). Shaft power = mass flow * specific
+  work / efficiency.
+- `drive_efficiency` has no default; drive input power needs it. Electric
+  power applies to `drive="electric"` only, fuel power and consumption to
+  `gas_turbine` and `gas_engine` only.
+- Single gas phase and fixed composition. The outlet temperature is not
+  calculated or passed to the network.
+
 ## Testing Approach
 
 - **Validation tests** comparing against reference implementations
