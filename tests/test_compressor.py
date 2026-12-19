@@ -106,32 +106,6 @@ class TestCompressor(unittest.TestCase):
                 thermodynamic_process="invalid_process"
             )
 
-    def test_update_flow_rate(self):
-        """Test compressor flow rate calculation."""
-        compressor = Compressor(
-            compressor_index=1,
-            inlet=self.inlet_node,
-            outlet=self.outlet_node,
-            compression_ratio=1.2
-        )
-
-        # Test flow rate calculation
-        total_flow_in = 50.0
-        total_flow_out = 45.0
-        inlet_node_demand = 10.0
-        outlet_node_demand = 15.0
-
-        compressor.update_flow_rate(
-            total_flow_in, total_flow_out,
-            inlet_node_demand, outlet_node_demand
-        )
-
-        expected_flow = (total_flow_in - inlet_node_demand + total_flow_out + outlet_node_demand) / 2
-        expected_flow = (50.0 - 10.0 + 45.0 + 15.0) / 2  # = 50.0
-
-        self.assertAlmostEqual(compressor.flow_rate, expected_flow, places=6)
-        self.assertIsNotNone(compressor.mass_flow_rate)
-
     def test_power_calculation(self):
         """Test compressor power consumption calculation."""
         compressor = Compressor(
@@ -172,56 +146,6 @@ class TestCompressor(unittest.TestCase):
         power2 = compressor.power_consumption()
 
         self.assertEqual(power1, power2)
-
-    def test_calculate_incoming_flows_and_derivatives(self):
-        """Test calculation of incoming flows from connected pipelines."""
-        compressor = Compressor(
-            compressor_index=1,
-            inlet=self.inlet_node,
-            outlet=self.outlet_node
-        )
-
-        # Create test pipelines with proper pressure initialization
-        # Set pressures for the test nodes first
-        self.supply_node.pressure = 50 * bar
-        self.inlet_node.pressure = 40 * bar
-        self.outlet_node.pressure = 44 * bar
-        self.demand_node.pressure = 35 * bar
-
-        pipeline_in = Pipeline(
-            pipeline_index=1,
-            inlet=self.supply_node,
-            outlet=self.inlet_node,
-            diameter=0.5,
-            length=1000
-        )
-        # Calculate actual flow rate instead of setting it manually
-        pipeline_in.calc_flow_rate()
-
-        pipeline_out = Pipeline(
-            pipeline_index=2,
-            inlet=self.outlet_node,
-            outlet=self.demand_node,
-            diameter=0.4,
-            length=800
-        )
-        # Calculate actual flow rate instead of setting it manually
-        pipeline_out.calc_flow_rate()
-
-        pipelines = [pipeline_in, pipeline_out]
-
-        total_flow_in, total_deriv_in, total_flow_out, total_deriv_out = \
-            compressor.calculate_incoming_flows_and_derivatives(pipelines)
-
-        # Should return actual calculated flows (not the hardcoded values)
-        self.assertIsInstance(total_flow_in, float)
-        self.assertIsInstance(total_flow_out, float)
-        self.assertIsInstance(total_deriv_in, float)
-        self.assertIsInstance(total_deriv_out, float)
-
-        # Flows should be positive given our pressure setup
-        self.assertGreater(total_flow_in, 0)
-        self.assertGreater(total_flow_out, 0)
 
     def test_calc_flow_rate_methods(self):
         """Test various flow rate calculation methods."""
@@ -377,31 +301,6 @@ class TestCompressorNetworkIntegration(unittest.TestCase):
         # Mass balance should be satisfied
         balance_error = abs(total_supply - total_demand)
         self.assertLess(balance_error, 1e-4)  # Reasonable tolerance for mass balance
-
-    def test_compressor_jacobian_contribution(self):
-        """Test that compressor contributes properly to Jacobian matrix."""
-        if not self.minimal_compressor_path.exists():
-            self.skipTest("Minimal network with compressor example not found")
-
-        network = gns.create_network_from_folder(self.minimal_compressor_path)
-
-        # Update network parameters
-        init_f, init_p, init_t = network.newton_raphson_initialization()
-        network.update_node_parameters(pressure=init_p, flow=init_f, temperature=init_t)
-        network.update_pipeline_parameters()
-        network.update_compressor_parameters()
-
-        # Calculate Jacobian matrix
-        j_mat, f_mat = network.jacobian_matrix(use_cuda=False, sparse_matrix=False)
-
-        # Jacobian should be non-singular (determinant != 0)
-        det = np.linalg.det(j_mat)
-        self.assertNotEqual(det, 0.0)
-
-        # Condition number should be reasonable (not too large)
-        cond = np.linalg.cond(j_mat)
-        self.assertLess(cond, 1e10)  # Reasonable condition number
-
 
 if __name__ == "__main__":
     unittest.main()

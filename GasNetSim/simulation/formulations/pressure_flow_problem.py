@@ -2,7 +2,9 @@ import logging
 
 import numpy as np
 
+from .compressor_groups import CompressorPressureGroups
 from .pressure_problem import PressureProblem, STATE_MAX_ITER
+from GasNetSim.components.compressor import Compressor
 from GasNetSim.components.pipeline import Pipeline
 
 logger = logging.getLogger(__name__)
@@ -21,13 +23,18 @@ class PressureFlowProblem(PressureProblem):
 
     State vector x (dimensionless)
     ------------------------------
-    [p_j / p_ref for every junction node, q_e / q_ref for every pipeline],
-    with p_ref the largest initial pressure and q_ref the largest initial nodal
-    or pipe flow, so that both blocks are of order one.
+    [p_a / p_ref for every pressure anchor, q_e / q_ref for every pipeline and
+    compressor], with p_ref the largest initial pressure and q_ref the largest
+    initial nodal or connection flow, so that both blocks are of order one.
+    Without compressors the anchors are the junction pressures. Nodes linked by
+    compressors share one anchor, p_i = factor_i * p_a (see compressor_groups),
+    so p_outlet = r * p_inlet holds exactly at every iterate; a group linked to
+    a fixed-pressure node has no anchor.
 
     Residual F(x), both blocks in sm3/s
     -----------------------------------
-    Junction node i:  f_i - (sum of inflows - sum of outflows).
+    Junction node i:  f_i - (sum of inflows - sum of outflows), compressor
+                      flows included.
     Pipeline e:       w_e * (p1^2 - p2^2 - S - h_e(q)),
     where h_e is the exact inverse of the pipe law of Pipeline.calc_flow_rate(),
     Q = C d / (d^2 + delta^2)^(1/4) with d = p1^2 - p2^2 - S:
@@ -43,17 +50,28 @@ class PressureFlowProblem(PressureProblem):
     Friction factors and gas properties are evaluated at the current iterate
     and held constant within an iteration, as in PressureProblem.
 
-    Only Pipeline connections are supported.
+    A compressor has no row of its own: its flow is an unknown that enters the
+    balances of its end nodes, and its pressure ratio is built into the
+    anchors. The number of unknowns equals the number of equations because a
+    group with k compressors has k fewer pressure unknowns than junctions.
+
+    Pipeline and Compressor connections are supported.
     """
+
+    SUPPORTED_CONNECTIONS = (Pipeline, Compressor)
 
     @staticmethod
     def unsupported_reason(network, use_cuda=False, sparse_matrix=False):
         """Why this formulation cannot solve the network, or None if it can."""
         unsupported = sorted(
-            {type(c).__name__ for c in network.connections.values() if type(c) is not Pipeline}
+            {type(c).__name__ for c in network.connections.values()
+             if type(c) not in PressureFlowProblem.SUPPORTED_CONNECTIONS}
         )
         if unsupported:
-            return f"PressureFlowProblem supports pipelines only; network contains {unsupported}."
+            return (
+                "PressureFlowProblem supports pipelines and compressors only; "
+                f"network contains {unsupported}."
+            )
         if use_cuda or sparse_matrix:
             return "PressureFlowProblem assembles a dense CPU matrix."
         return None
@@ -75,6 +93,12 @@ class PressureFlowProblem(PressureProblem):
         self._n_j = len(self._junction_sim_indices)
         self._m = len(self._edges)
         self._row_of_node = {sim: k for k, sim in enumerate(self._junction_sim_indices)}
+        # Pressure unknowns: one per anchor (see compressor_groups).
+        self._n_p = self._groups.n_free
+        self._pipes = [(e, c) for e, c in enumerate(self._edges) if type(c) is Pipeline]
+        self._compressor_edges = [
+            e for e, c in enumerate(self._edges) if type(c) is Compressor
+        ]
         self._p_ref = None
         self._q_ref = None
 
@@ -83,11 +107,21 @@ class PressureFlowProblem(PressureProblem):
     # ------------------------------------------------------------------
 
     def initial_state(self) -> np.ndarray:
-        """Initial pressures as in PressureProblem; initial flows from the pipe law."""
+        """Initial pressures as in PressureProblem; initial pipe flows from the
+        pipe law, and compressor flows that best close the nodal balances."""
         x_p = super().initial_state()
         network = self.network
         network.update_connection_flow_rate()
-        q0 = np.array([c.calculate_stable_flow_rate() for c in self._edges], dtype=float)
+        q0 = np.array(
+            [c.calculate_stable_flow_rate() if type(c) is Pipeline else 0.0
+             for c in self._edges],
+            dtype=float,
+        )
+        if self._compressor_edges:
+            imbalance = np.asarray(self._f_target, dtype=float) - self._net_inflow(q0)
+            q0[self._compressor_edges] = self._groups.compressor_flows(
+                imbalance, self._junction_sim_indices
+            )
 
         self._p_ref = float(np.max(np.abs(x_p))) if len(x_p) else 1.0e5
         self._q_ref = float(max(np.max(np.abs(self._f_target)), np.max(np.abs(q0)), 1.0))
@@ -100,9 +134,10 @@ class PressureFlowProblem(PressureProblem):
         # last evaluation was at x). Its gas mixtures then already hold the
         # tracked compositions; only write the solved values back.
         self._compute(x)
-        p_j, q = self._split(x)
-        for k, sim_idx in enumerate(self._junction_sim_indices):
-            network.nodes[network.simulation_node_index_to_node_id(sim_idx)].pressure = p_j[k]
+        p_a, q = self._split(x)
+        p_full = self._x_to_full_p(p_a)
+        for sim_idx in self._junction_sim_indices:
+            network.nodes[network.simulation_node_index_to_node_id(sim_idx)].pressure = p_full[sim_idx]
         for connection, q_e in zip(self._edges, q):
             connection.flow_rate = float(q_e)
 
@@ -129,17 +164,27 @@ class PressureFlowProblem(PressureProblem):
     def final_residual(self) -> np.ndarray:
         """Nodal balance and weighted pipe laws at the returned pressures/flows."""
         nodal = super().final_residual()
-        pipe_rows = np.empty(self._m)
-        for e, pipe in enumerate(self._edges):
-            pipe_rows[e], _ = self._pipe_law_residual_and_slope(pipe, pipe.flow_rate)
+        pipe_rows = np.empty(len(self._pipes))
+        for k, (_, pipe) in enumerate(self._pipes):
+            pipe_rows[k], _ = self._pipe_law_residual_and_slope(pipe, pipe.flow_rate)
         return np.concatenate((nodal, pipe_rows))
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _build_pressure_groups(self):
+        # Always: without compressors every junction is its own anchor.
+        return CompressorPressureGroups(
+            self.network, self._non_junction_ids, self._junction_sim_indices
+        )
+
+    def _compressor_flows_are_unknowns(self) -> bool:
+        return True
+
     def _split(self, x):
-        return x[: self._n_j] * self._p_ref, x[self._n_j:] * self._q_ref
+        """Anchor pressures (Pa) and connection flows (sm3/s)."""
+        return x[: self._n_p] * self._p_ref, x[self._n_p:] * self._q_ref
 
     def _net_inflow(self, q):
         n = self.network.get_simulation_node_count()
@@ -175,8 +220,8 @@ class PressureFlowProblem(PressureProblem):
         tracking is repeated until the compositions agree with the gas they
         were moved with. See PressureProblem._settle_state.
         """
-        p_j, q = self._split(x)
-        p_full = self._x_to_full_p(p_j)
+        p_a, q = self._split(x)
+        p_full = self._x_to_full_p(p_a)
         if self.run_composition_tracking:
             self._restore_start_compositions()
         for connection, q_e in zip(self._edges, q):
@@ -207,16 +252,17 @@ class PressureFlowProblem(PressureProblem):
         if cache_key == self._cache_key:
             return self._cache_r, self._cache_J
 
-        n_j, m = self._n_j, self._m
+        n_j, n_p, m = self._n_j, self._n_p, self._m
+        n_pipe = len(self._pipes)
         _, q = self._split(x)
         self._settle_state(x)
 
-        residual = np.zeros(n_j + m)
-        jac = np.zeros((n_j + m, n_j + m))
+        residual = np.zeros(n_j + n_pipe)
+        jac = np.zeros((n_j + n_pipe, n_p + m))
 
         # Node rows: f_i - (inflow - outflow), with the demands of the settled
-        # state; dF_i/dq_e = +1 at the inlet node, -1 at the outlet node;
-        # J = dF/dx, scaled by q_ref.
+        # state; dF_i/dq_e = +1 at the inlet node, -1 at the outlet node, for
+        # pipes and compressors alike; J = dF/dx, scaled by q_ref.
         self._f_target = self._nodal_flow_targets()
         net_in = self._net_inflow(q)
         f_target = np.asarray(self._f_target, dtype=float)
@@ -226,25 +272,26 @@ class PressureFlowProblem(PressureProblem):
             ku = self._row_of_node.get(self._u[e])
             kv = self._row_of_node.get(self._v[e])
             if ku is not None:
-                jac[ku, n_j + e] = self._q_ref
+                jac[ku, n_p + e] = self._q_ref
             if kv is not None:
-                jac[kv, n_j + e] = -self._q_ref
+                jac[kv, n_p + e] = -self._q_ref
 
-        # Pipe rows.
-        for e, pipe in enumerate(self._edges):
+        # Pipe rows. A pressure enters through its anchor:
+        # dp_i/dx_a = factor_i * p_ref.
+        groups = self._groups
+        for row, (e, pipe) in enumerate(self._pipes, start=n_j):
             p1, p2 = pipe.inlet.pressure, pipe.outlet.pressure
             # Row weighting is held fixed within this Newton iteration.
-            residual[n_j + e], w = self._pipe_law_residual_and_slope(pipe, q[e])
+            residual[row], w = self._pipe_law_residual_and_slope(pipe, q[e])
             # dF_e/dq_e = -w * dh/dq = -1, since w = dq/dd = 1 / (dh/dq).
-            jac[n_j + e, n_j + e] = -self._q_ref
-            ku = self._row_of_node.get(self._u[e])
-            kv = self._row_of_node.get(self._v[e])
-            if ku is not None:
+            jac[row, n_p + e] = -self._q_ref
+            cu, cv = groups.column(self._u[e]), groups.column(self._v[e])
+            if cu >= 0:
                 df_dp1 = 2 * p1 - pipe.calc_slope_correction_pressure_derivative(is_inlet=True)
-                jac[n_j + e, ku] = w * df_dp1 * self._p_ref
-            if kv is not None:
+                jac[row, cu] += w * df_dp1 * groups.factor[self._u[e]] * self._p_ref
+            if cv >= 0:
                 df_dp2 = -2 * p2 - pipe.calc_slope_correction_pressure_derivative(is_inlet=False)
-                jac[n_j + e, kv] = w * df_dp2 * self._p_ref
+                jac[row, cv] += w * df_dp2 * groups.factor[self._v[e]] * self._p_ref
 
         self._cache_key = cache_key
         self._cache_r = residual

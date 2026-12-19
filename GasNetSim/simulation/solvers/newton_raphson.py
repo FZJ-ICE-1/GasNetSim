@@ -31,7 +31,8 @@ class NewtonRaphsonSolver(Solver):
             J = jacobian_fn(x)
             r = residual_fn(x)
 
-            err = float(np.max(np.abs(r)))
+            # Fixed pressures can leave no equations after elimination.
+            err = float(np.max(np.abs(r), initial=0.0))
             logger.debug(f"Newton iteration {n_iter}: max|F| = {err:.3e}")
 
             if err <= tol:

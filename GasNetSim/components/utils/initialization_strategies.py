@@ -366,8 +366,17 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
 
         p_outlet = p_inlet * (1 - max_pressure_drop * (res / max_res))
 
-    Shortpipes (zero resistance) get no pressure drop. Iteration continues
+    Shortpipes (zero resistance) get no pressure drop. A compressor carries a
+    pressure across with its ratio (p_outlet = r * p_inlet), so that nodes
+    reached only through compressors are initialized too. Iteration continues
     until no pressure value changes (converged assignment).
+
+    The drop applies per connection and compounds along a path: on a chain of
+    35 equal pipes in series (with or without compressors between them) the
+    last node starts at about 1e-4 Pa, and Newton needs about 50 (nodal) or
+    105 (pressure-flow) iterations, beyond the default ``max_iter=100``. A
+    smaller ``max_pressure_drop`` (e.g. 0.02, through ``initialization_kwargs``)
+    starts such chains near their solution (13-18 iterations).
 
     Args:
         network: Network object
@@ -402,7 +411,9 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
             for x in network.shortpipes.values()
         ]
 
-    max_resistance = max(r[2] for r in resistance)
+    # Compressor-only networks have no resistive edges.
+    max_resistance = max((r[2] for r in resistance), default=0.0)
+    fixed_ids = set(network.reference_nodes)
 
     pressure_init = [node.pressure for node in network.nodes.values()]
     pressure_init_old = []
@@ -415,11 +426,30 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
             drop = max_pressure_drop * (res / max_resistance) if max_resistance > 0 else 0
             if pressure_init[i] is None and pressure_init[j] is None:
                 pass
-            elif pressure_init[j] is None or pressure_init[i] == pressure_init[j]:
+            elif pressure_init[j] is None or (
+                pressure_init[i] == pressure_init[j] and outlet_node_id not in fixed_ids
+            ):
+                # A pressure guess may be perturbed, a boundary condition may not.
                 pressure_init[j] = pressure_init[i] * (1 - drop)
             elif pressure_init[i] is None and pressure_init[j] is not None:
                 pressure_init[i] = pressure_init[j] / (1 - drop) if drop < 1 else pressure_init[j]
+        for compressor in (network.compressors or {}).values():
+            i = network.node_id_to_simulation_node_index(compressor.inlet_index)
+            j = network.node_id_to_simulation_node_index(compressor.outlet_index)
+            if pressure_init[j] is None and pressure_init[i] is not None:
+                pressure_init[j] = pressure_init[i] * compressor.compression_ratio
+            elif pressure_init[i] is None and pressure_init[j] is not None:
+                pressure_init[i] = pressure_init[j] / compressor.compression_ratio
 
+    unreached = [
+        network.simulation_node_index_to_node_id(k)
+        for k, p in enumerate(pressure_init) if p is None
+    ]
+    if unreached:
+        raise ValueError(
+            f"No connection path from a node with known pressure to node(s) "
+            f"{sorted(unreached)[:10]}; they cannot be initialized."
+        )
     return pressure_init
 
 

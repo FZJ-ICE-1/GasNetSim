@@ -141,42 +141,76 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
     :return: A dictionary of compressor indices to Compressor objects.
     """
     compressors = dict()
-    
-    try:
-        df_compressors = pd.read_csv(path_to_file, delimiter=";")
-        df_compressors = df_compressors.replace({np.nan: None})
-        
-        for index, row in df_compressors.iterrows():
-            compressor_index = int(row["compressor_index"])
-            inlet_index = int(row["inlet"])
-            outlet_index = int(row["outlet"])
-            compression_ratio = float(row["compression_ratio"]) if row["compression_ratio"] is not None else 1.1
-            efficiency = float(row["efficiency"]) if row["efficiency"] is not None else 0.85
-            thermodynamic_process = row["thermodynamic_process"] if row["thermodynamic_process"] is not None else "isentropic"
-            drive = row["drive"] if "drive" in row and row["drive"] is not None else "electric"
-            
-            # Get inlet and outlet nodes
-            inlet_node = network_nodes[inlet_index]
-            outlet_node = network_nodes[outlet_index]
-            
-            # Create compressor object
-            compressor = Compressor(
+
+    # Preserve IDs exactly and distinguish empty cells from an explicit NaN.
+    df_compressors = pd.read_csv(path_to_file, delimiter=";", dtype=str, keep_default_na=False)
+    missing = [c for c in ("compressor_index", "inlet", "outlet") if c not in df_compressors.columns]
+    if missing:
+        raise ValueError(
+            f"Compressor file {path_to_file} lacks the column(s) {missing}; "
+            f"it has {list(df_compressors.columns)}."
+        )
+
+    def value(row, column, default):
+        v = row.get(column, "").strip()
+        return default if not v else v
+
+    def integer_id(row, column):
+        # Accept integer-valued decimal IDs from spreadsheets, never truncate.
+        raw = row[column].strip()
+        whole, dot, fraction = raw.partition(".")
+        if dot and fraction.strip("0"):
+            raise ValueError(f"{column} must be an integer, got {raw!r}")
+        return int(whole)
+
+    for position, row in df_compressors.iterrows():
+        # Line in the file: header is line 1.
+        where = f"{path_to_file}, line {position + 2}"
+        try:
+            compressor_index = integer_id(row, "compressor_index")
+            inlet_index = integer_id(row, "inlet")
+            outlet_index = integer_id(row, "outlet")
+            compression_ratio = float(value(row, "compression_ratio", 1.1))
+            efficiency = float(value(row, "efficiency", 0.85))
+            thermodynamic_process = value(row, "thermodynamic_process", "isentropic")
+            drive = value(row, "drive", "electric")
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid compressor in {where}: {e}") from e
+        for role, node_index in (("inlet", inlet_index), ("outlet", outlet_index)):
+            if node_index not in network_nodes:
+                raise ValueError(
+                    f"Compressor {compressor_index} in {where}: {role} node "
+                    f"{node_index} is not in the nodes file."
+                )
+        if compressor_index in compressors:
+            raise ValueError(
+                f"Compressor {compressor_index} in {where} is defined twice."
+            )
+        if not np.isfinite(compression_ratio) or compression_ratio <= 0:
+            raise ValueError(
+                f"Compressor {compressor_index} in {where}: compression ratio "
+                f"{compression_ratio} must be a positive number."
+            )
+
+        if not (0 < efficiency <= 1):
+            raise ValueError(
+                f"Compressor {compressor_index} in {where}: efficiency "
+                f"{efficiency} must be in (0, 1]."
+            )
+
+        try:
+            compressors[compressor_index] = Compressor(
                 compressor_index=compressor_index,
-                inlet=inlet_node,
-                outlet=outlet_node,
+                inlet=network_nodes[inlet_index],
+                outlet=network_nodes[outlet_index],
                 compression_ratio=compression_ratio,
                 efficiency=efficiency,
                 thermodynamic_process=thermodynamic_process,
-                drive=drive
+                drive=drive,
             )
-            
-            compressors[compressor_index] = compressor
-            
-    except FileNotFoundError:
-        print(f"Compressor file not found: {path_to_file}")
-    except Exception as e:
-        print(f"Error reading compressors: {e}")
-        
+        except ValueError as e:
+            raise ValueError(f"Compressor {compressor_index} in {where}: {e}") from e
+
     return compressors
 
 
@@ -269,6 +303,62 @@ def create_network_from_csv(
     )
 
 
+# Keywords naming the component in a network folder's CSV file names, e.g.
+# "<network>_compressors.csv"; longest first, so that "linear_resistance" is
+# found before "resistance".
+FOLDER_COMPONENT_KEYWORDS = sorted(
+    [
+        ("nodes", "node"),
+        ("pipelines", "pipeline"),
+        ("compressors", "compressor"),
+        ("resistances", "resistance"),
+        ("linear_resistances", "linear_resistance"),
+        ("linear_resistances", "linearr"),
+        ("shortpipes", "shortpipe"),
+    ],
+    key=lambda item: -len(item[1]),
+)
+
+
+def folder_file_component(stem):
+    """The network component a CSV file in a network folder holds, or None.
+
+    The name's ending decides ("..._nodes", "..._compressors", also without the
+    plural "s" or the underscore), so that the name of the network itself does
+    not count: every file of "minimal_network_with_compressor" contains
+    "compressor". A name that ends otherwise is matched by the one keyword it
+    contains; a name with several is ambiguous.
+    """
+    name = stem.lower()
+    for component, keyword in FOLDER_COMPONENT_KEYWORDS:
+        if name.endswith(keyword) or name.endswith(keyword + "s"):
+            return component
+    found = {component for component, keyword in FOLDER_COMPONENT_KEYWORDS if keyword in name}
+    if len(found) > 1:
+        raise ValueError(
+            f"Cannot tell which component the file {stem!r} holds: its name "
+            f"contains the keywords of {sorted(found)}. End the name with one "
+            "of them, e.g. '<network>_nodes.csv'."
+        )
+    return found.pop() if found else None
+
+
+def folder_component_files(path_to_folder: Path) -> dict:
+    """{component: file} for the CSV files in a network folder."""
+    files = {}
+    for file in sorted(path_to_folder.glob("*.csv")):
+        component = folder_file_component(file.stem)
+        if component is None:
+            continue
+        if component in files:
+            raise ValueError(
+                f"Both {files[component].name} and {file.name} in "
+                f"{path_to_folder} look like the {component} file."
+            )
+        files[component] = file
+    return files
+
+
 def create_network_from_folder(
     path_to_folder: Path,
     conversion_factor=1.0,
@@ -282,8 +372,8 @@ def create_network_from_folder(
     :param conversion_factor: Conversion factor for pipeline data.
     :return: A Network object.
     """
-    all_files = list(path_to_folder.glob("*.csv"))
-    nodes_file = next((file for file in all_files if "node" in file.stem), None)
+    files = folder_component_files(Path(path_to_folder))
+    nodes_file = files.get("nodes")
 
     if nodes_file is None:
         raise FileNotFoundError("Nodes file is required to create the network.")
@@ -302,25 +392,22 @@ def create_network_from_folder(
 
     # Mapping of component names to their corresponding read functions
     read_functions = {
-        "pipeline": read_pipelines,
-        "compressor": read_compressors,
-        "resistance": read_resistances,
-        "linearR": read_linear_resistances,
-        "shortpipe": read_shortpipes,
+        "pipelines": read_pipelines,
+        "compressors": read_compressors,
+        "resistances": read_resistances,
+        "linear_resistances": read_linear_resistances,
+        "shortpipes": read_shortpipes,
     }
 
     # Read other components if provided
-    for file in all_files:
-        file_name = file.stem
-        for component_key, read_function in read_functions.items():
-            if component_key in file_name:
-                if component_key == "pipeline":
-                    network_components[component_key + "s"] = read_function(
-                        file, nodes, conversion_factor
-                    )
-                else:
-                    network_components[component_key + "s"] = read_function(file, nodes)
-                break
+    for component, read_function in read_functions.items():
+        file = files.get(component)
+        if file is None:
+            continue
+        if component == "pipelines":
+            network_components[component] = read_function(file, nodes, conversion_factor)
+        else:
+            network_components[component] = read_function(file, nodes)
 
     # Create and return the Network object
     return Network(

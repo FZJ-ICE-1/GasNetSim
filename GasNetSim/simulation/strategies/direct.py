@@ -5,7 +5,9 @@ from GasNetSim.simulation.convergence import (
     max_abs_residual,
     max_mixing_residual,
     nonpositive_pressure_nodes,
+    reverse_flow_compressors,
 )
+from GasNetSim.components.compressor import ReverseFlowError
 
 from GasNetSim.simulation.formulations import PressureFlowProblem, PressureProblem
 from GasNetSim.simulation.solvers import NewtonRaphsonSolver
@@ -139,6 +141,16 @@ class DirectStrategy(Strategy):
                 f"Solution has non-positive absolute pressure at "
                 f"{len(nonpositive)} node(s), e.g. node {nonpositive[0]} "
                 f"({network.nodes[nonpositive[0]].pressure:.4g} Pa)."
+            )
+        # Likewise a root that sends gas backwards through a compressor.
+        reverse = reverse_flow_compressors(network, tol)
+        if reverse:
+            compressor = network.compressors[reverse[0]]
+            raise ReverseFlowError(
+                f"Solution needs reverse flow through {len(reverse)} "
+                f"compressor(s), e.g. compressor {reverse[0]} "
+                f"({compressor.flow_rate:.4g} sm3/s from node "
+                f"{compressor.inlet_index} to {compressor.outlet_index})."
             )
         # With instantaneous mixing every node must hold the mix of its inflows.
         # The tracker cannot order a state whose flow directions form a loop
