@@ -245,14 +245,16 @@ class Network:
         return max(abs(p) for p in known)
 
     def apply_zero_flow_smoothing(self):
-        """Set every pipeline's zero-flow smoothing parameter from the network's
-        reference pressure (see pipeline.ZERO_FLOW_SMOOTHING_RELATIVE). Called on
-        construction and at the start of each solve, so it is fixed during one."""
-        if not self.pipelines:
+        """Set the zero-flow smoothing parameter of every pipeline and
+        (square-law) resistance from the network's reference pressure (see
+        pipeline.ZERO_FLOW_SMOOTHING_RELATIVE). Called on construction and at
+        the start of each solve, so it is fixed during one."""
+        smoothed = [*(self.pipelines or {}).values(), *(self.resistances or {}).values()]
+        if not smoothed:
             return
         delta = zero_flow_smoothing_pa2(self.zero_flow_reference_pressure())
-        for pipe in self.pipelines.values():
-            pipe.zero_flow_smoothing_pa2 = delta
+        for connection in smoothed:
+            connection.zero_flow_smoothing_pa2 = delta
 
     def _create_connection_mappings(self):
         """
@@ -611,8 +613,7 @@ class Network:
 
         if self.pipelines is not None:
             self.update_pipeline_parameters()
-        if self.resistances is not None:
-            self.update_resistance_parameters()
+        self.update_resistance_parameters()
         if self.compressors is not None:
             self.update_compressor_parameters()
 
@@ -644,8 +645,7 @@ class Network:
 
         if self.pipelines is not None:
             self.update_pipeline_parameters()
-        if self.resistances is not None:
-            self.update_resistance_parameters()
+        self.update_resistance_parameters()
         if self.compressors is not None:
             self.update_compressor_parameters()
 
@@ -936,7 +936,9 @@ class Network:
             pipe.update_gas_mixture()
 
     def update_resistance_parameters(self):
-        for index, r in self.resistances.items():
+        """Refresh the end nodes and upstream gas of resistances and linear
+        resistances."""
+        for r in [*(self.resistances or {}).values(), *(self.linear_resistances or {}).values()]:
             r.inlet = self.nodes[r.inlet_index]
             r.outlet = self.nodes[r.outlet_index]
             r.update_gas_mixture()

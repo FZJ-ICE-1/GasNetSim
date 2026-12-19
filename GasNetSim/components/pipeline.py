@@ -564,14 +564,25 @@ class Pipeline:
         return self.gas_mixture.composition
 
 
-class Resistance:
+class _LumpedResistance:
+    """Shared part of Resistance and LinearResistance: a connection without
+    volume whose flow [sm3/s] follows from its end pressures through
+    ``resistance``. The gas properties in the law are those of the upstream
+    node's gas (update_gas_mixture)."""
+
     def __init__(self, inlet: Node, outlet: Node, resistance=1e6):
+        if isinstance(resistance, bool) or not (
+            isinstance(resistance, (int, float, np.integer, np.floating))
+            and math.isfinite(resistance) and resistance > 0
+        ):
+            raise ValueError(f"Resistance must be a positive number, got {resistance!r}.")
         self.inlet = inlet
         self.outlet = outlet
         self.inlet_index = inlet.index
         self.outlet_index = outlet.index
         self.resistance = resistance
         self.flow_rate = None
+        self.flow_velocity = None
         self.gas_mixture = self.inlet.gas_mixture
 
     def update_gas_mixture(self):
@@ -599,50 +610,17 @@ class Resistance:
         return 1 / (specific_gravity * avg_temperature * z * f) ** 0.5 / self.resistance
 
     def determine_flow_direction(self):
-        """
-        Determine the flow direction inside a pipeline
-        :return: -1 or 1, respectively from inlet to outlet or contrariwise
-        """
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-        slope_correction = 0  # TODO slope correction equals 0?
+        """1 from inlet to outlet, -1 the other way, 0 for equal pressures."""
+        return int(np.sign(self.inlet.pressure - self.outlet.pressure))
 
-        try:
-            p1**2 - p2**2 - slope_correction
-        except ValueError or TypeError:
-            print(f"p1: {p1}, p2: {p2}")
-        if p1**2 - p2**2 - slope_correction > 0:
-            return 1
-        elif p1**2 - p2**2 - slope_correction < 0:
-            return -1
-        else:
-            raise ValueError("Got condition case 0.")
+    def calculate_stable_flow_rate(self):
+        """Flow rate [sm3/s] at the current pressures, stored in ``flow_rate``.
+        The law has no flow-dependent coefficient, so no iteration is needed."""
+        return self.calc_flow_rate()
 
-    def calc_flow_rate(self):
-        """
-        Calculate the volumetric flow rate through the pipe
-        :return: Volumetric flow rate [sm3/s]
-        """
-        flow_direction = self.determine_flow_direction()
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-
-        slope_correction = 0
-        tmp = self.calculate_coefficient_for_iteration()
-
-        return flow_direction * abs(p1**2 - p2**2 - slope_correction) ** (1 / 2) * tmp
-
-    def flow_rate_first_order_derivative(self, is_inlet=True):
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-        slope_corr = self.calc_pipe_slope_correction()
-        pipeline_coefficient = self.calculate_coefficient_for_iteration()
-        tmp = (abs(p1**2 - p2**2 - slope_corr)) ** (-0.5)
-
-        if is_inlet:
-            return pipeline_coefficient * p1 * tmp
-        else:
-            return pipeline_coefficient * p2 * tmp
+    def calc_flow_velocity(self):
+        """A lumped resistance has no cross-section, hence no velocity."""
+        return None
 
     def calc_gas_mass_flow(self):
         """
@@ -661,94 +639,62 @@ class Resistance:
         return 288.15
 
 
-class LinearResistance:
+class Resistance(_LumpedResistance):
+    """Q = c sign(d) sqrt(|d|), d = p1^2 - p2^2, c = 1 / sqrt(SG T Z f) / resistance,
+    smoothed at zero flow like the pipe law (see ZERO_FLOW_SMOOTHING_RELATIVE)."""
+
     def __init__(self, inlet: Node, outlet: Node, resistance=1e6):
-        self.inlet = inlet
-        self.outlet = outlet
-        self.inlet_index = inlet.index
-        self.outlet_index = outlet.index
-        self.resistance = resistance
-        self.flow_rate = None
-        self.gas_mixture = self.inlet.gas_mixture
+        super().__init__(inlet, outlet, resistance)
+        # Zero-flow smoothing parameter delta [Pa^2]; set by the network
+        # (Network.apply_zero_flow_smoothing), else from the end pressures.
+        self.zero_flow_smoothing_pa2 = None
 
-    def update_gas_mixture(self):
-        if self.flow_rate is None or self.flow_rate >= 0:
-            self.gas_mixture = self.inlet.gas_mixture
-        else:
-            self.gas_mixture = self.outlet.gas_mixture
-
-    def calc_pipe_slope_correction(self):
-        return 0
-
-    def calculate_coefficient_for_iteration(self):
-        avg_temperature = 288.15  # TODO temperature calculation for resistance
-        z = self.gas_mixture.compressibility
-        f = 0.01
-        specific_gravity = self.gas_mixture.specific_gravity
-
-        if specific_gravity < 0:
-            specific_gravity = 0.5
-            logging.debug(self.gas_mixture.zs)
-            logging.warning(
-                "Gas mixture specific gravity is smaller than 0, set it as default value 0.5."
-            )
-
-        return 1 / (specific_gravity * avg_temperature * z * f) ** 0.5 / self.resistance
-
-    def determine_flow_direction(self):
-        """
-        Determine the flow direction inside a pipeline
-        :return: -1 or 1, respectively from inlet to outlet or contrariwise
-        """
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-
-        try:
-            p1 - p2
-        except ValueError or TypeError:
-            print(f"p1: {p1}, p2: {p2}")
-        if p1 > p2:
-            return 1
-        elif p1 < p2:
-            return -1
-        else:
-            raise ValueError("Got condition case 0.")
+    def zero_flow_smoothing(self):
+        """Smoothing parameter delta [Pa^2], as Pipeline.zero_flow_smoothing."""
+        if self.zero_flow_smoothing_pa2 is None:
+            pressures = [abs(p) for p in (self.inlet.pressure, self.outlet.pressure) if p]
+            if not pressures:
+                raise ValueError("Zero-flow smoothing needs a pressure at either end.")
+            self.zero_flow_smoothing_pa2 = zero_flow_smoothing_pa2(max(pressures))
+        return self.zero_flow_smoothing_pa2
 
     def calc_flow_rate(self):
         """
-        Calculate the volumetric flow rate through the pipe
+        Calculate the volumetric flow rate through the resistance
         :return: Volumetric flow rate [sm3/s]
         """
-        flow_direction = self.determine_flow_direction()
-        p1 = self.inlet.pressure
-        p2 = self.outlet.pressure
-
-        tmp = self.calculate_coefficient_for_iteration()
-
-        return flow_direction * abs(p1 - p2) * tmp
+        drive = self.inlet.pressure**2 - self.outlet.pressure**2
+        delta = self.zero_flow_smoothing()
+        self.flow_rate = self.calculate_coefficient_for_iteration() * drive * (drive**2 + delta**2) ** -0.25
+        return self.flow_rate
 
     def flow_rate_first_order_derivative(self, is_inlet=True):
+        """dQ/dp_inlet (is_inlet) or -dQ/dp_outlet, both positive."""
         p1 = self.inlet.pressure
         p2 = self.outlet.pressure
-        pipeline_coefficient = self.calculate_coefficient_for_iteration()
+        coefficient = self.calculate_coefficient_for_iteration()
+        drive = p1**2 - p2**2
+        delta2 = self.zero_flow_smoothing() ** 2
+        tmp = 2.0 * (drive**2 / 2.0 + delta2) / (drive**2 + delta2) ** 1.25
+        return coefficient * (p1 if is_inlet else p2) * tmp
 
-        return pipeline_coefficient
 
-    def calc_gas_mass_flow(self):
-        """
-        Calculate gas mass flow rate through the pipe
-        :return: Mass flow rate [kg/s]
-        """
-        q = self.calc_flow_rate()
-        return q * self.gas_mixture.standard_density
+class LinearResistance(_LumpedResistance):
+    """Q = c (p1 - p2), c = 1 / sqrt(SG T Z f) / resistance."""
 
-    def calc_pipe_outlet_temp(self):
+    def calc_flow_rate(self):
         """
+        Calculate the volumetric flow rate through the resistance
+        :return: Volumetric flow rate [sm3/s]
+        """
+        self.flow_rate = (
+            self.calculate_coefficient_for_iteration() * (self.inlet.pressure - self.outlet.pressure)
+        )
+        return self.flow_rate
 
-        :return:
-        """
-        # TODO: non-static method
-        return 288.15
+    def flow_rate_first_order_derivative(self, is_inlet=True):
+        """dQ/dp_inlet (is_inlet) or -dQ/dp_outlet, both equal to c."""
+        return self.calculate_coefficient_for_iteration()
 
 
 class ShortPipe:
