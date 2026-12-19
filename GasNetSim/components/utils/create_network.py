@@ -142,8 +142,8 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
     """
     compressors = dict()
 
-    df_compressors = pd.read_csv(path_to_file, delimiter=";")
-    df_compressors = df_compressors.replace({np.nan: None})
+    # Preserve IDs exactly and distinguish empty cells from an explicit NaN.
+    df_compressors = pd.read_csv(path_to_file, delimiter=";", dtype=str, keep_default_na=False)
     missing = [c for c in ("compressor_index", "inlet", "outlet") if c not in df_compressors.columns]
     if missing:
         raise ValueError(
@@ -152,16 +152,24 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
         )
 
     def value(row, column, default):
-        v = row.get(column)
-        return default if v is None else v
+        v = row.get(column, "").strip()
+        return default if not v else v
+
+    def integer_id(row, column):
+        # Accept integer-valued decimal IDs from spreadsheets, never truncate.
+        raw = row[column].strip()
+        whole, dot, fraction = raw.partition(".")
+        if dot and fraction.strip("0"):
+            raise ValueError(f"{column} must be an integer, got {raw!r}")
+        return int(whole)
 
     for position, row in df_compressors.iterrows():
         # Line in the file: header is line 1.
         where = f"{path_to_file}, line {position + 2}"
         try:
-            compressor_index = int(row["compressor_index"])
-            inlet_index = int(row["inlet"])
-            outlet_index = int(row["outlet"])
+            compressor_index = integer_id(row, "compressor_index")
+            inlet_index = integer_id(row, "inlet")
+            outlet_index = integer_id(row, "outlet")
             compression_ratio = float(value(row, "compression_ratio", 1.1))
             efficiency = float(value(row, "efficiency", 0.85))
             thermodynamic_process = value(row, "thermodynamic_process", "isentropic")
@@ -182,6 +190,12 @@ def read_compressors(path_to_file: Path, network_nodes: dict) -> dict:
             raise ValueError(
                 f"Compressor {compressor_index} in {where}: compression ratio "
                 f"{compression_ratio} must be a positive number."
+            )
+
+        if not (0 < efficiency <= 1):
+            raise ValueError(
+                f"Compressor {compressor_index} in {where}: efficiency "
+                f"{efficiency} must be in (0, 1]."
             )
 
         try:

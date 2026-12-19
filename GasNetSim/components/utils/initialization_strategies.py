@@ -404,7 +404,9 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
             for x in network.shortpipes.values()
         ]
 
-    max_resistance = max(r[2] for r in resistance)
+    # Compressor-only networks have no resistive edges.
+    max_resistance = max((r[2] for r in resistance), default=0.0)
+    fixed_ids = set(network.reference_nodes)
 
     pressure_init = [node.pressure for node in network.nodes.values()]
     pressure_init_old = []
@@ -417,7 +419,10 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
             drop = max_pressure_drop * (res / max_resistance) if max_resistance > 0 else 0
             if pressure_init[i] is None and pressure_init[j] is None:
                 pass
-            elif pressure_init[j] is None or pressure_init[i] == pressure_init[j]:
+            elif pressure_init[j] is None or (
+                pressure_init[i] == pressure_init[j] and outlet_node_id not in fixed_ids
+            ):
+                # A pressure guess may be perturbed, a boundary condition may not.
                 pressure_init[j] = pressure_init[i] * (1 - drop)
             elif pressure_init[i] is None and pressure_init[j] is not None:
                 pressure_init[i] = pressure_init[j] / (1 - drop) if drop < 1 else pressure_init[j]

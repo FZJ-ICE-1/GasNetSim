@@ -159,7 +159,8 @@ class PressureProblem(Problem):
         )
 
         # Cache for last _compute(x) result
-        self._cache_key: bytes = b""
+        # When all pressures are fixed by ratios, b"" is a valid state key.
+        self._cache_key = None
         self._cache_r: np.ndarray = None
         self._cache_J = None
 

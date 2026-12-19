@@ -264,3 +264,45 @@ def _undetermined(kind):
 def test_undetermined_compressor_networks_are_refused(kind, message, formulation):
     with pytest.raises(ValueError, match=message):
         _undetermined(kind).simulation(tol=1e-7, formulation=formulation)
+
+
+@pytest.mark.parametrize("formulation", FORMULATIONS)
+def test_equal_initial_pressures_preserve_downstream_reference(formulation):
+    # The input pressure at 2 is already the correct warm start. With equal
+    # pressures across the pipe the outlet reference supplies no flow.
+    nodes = {1: node(1, "reference", 50 * bar), 2: node(2, "demand", 60 * bar, q=10.0),
+             3: node(3, "reference", 60 * bar)}
+    net = Network(nodes=nodes, pipelines={1: Pipeline(1, nodes[2], nodes[3], 0.5, 50_000)},
+                  compressors={1: Compressor(1, nodes[1], nodes[2], compression_ratio=1.2)})
+    net = solve(net, formulation)
+    assert net.nodes[3].pressure == 60 * bar
+    assert net.pipelines[1].flow_rate == pytest.approx(0.0, abs=1e-7)
+    assert net.compressors[1].flow_rate == pytest.approx(10.0, abs=1e-7)
+
+
+@pytest.mark.parametrize("formulation, strategy", [
+    ("pressure", "direct"), ("pressure_flow", "direct"), ("pressure", "staggered"),
+])
+@pytest.mark.parametrize("idle_branch", [False, True])
+def test_compressor_with_no_free_pressures(formulation, strategy, idle_branch):
+    nodes = {1: node(1, "reference", 50 * bar), 2: node(2, "demand", q=10.0)}
+    pipes = None
+    if idle_branch:
+        nodes[3] = node(3)
+        pipes = {1: Pipeline(1, nodes[2], nodes[3], 0.5, 5000)}
+    net = Network(nodes=nodes, pipelines=pipes,
+                  compressors={1: Compressor(1, nodes[1], nodes[2], compression_ratio=1.2)})
+    net = solve(net, formulation, coupling_strategy=strategy)
+    assert net.nodes[2].pressure == 60 * bar
+    assert net.compressors[1].flow_rate == pytest.approx(10.0, abs=1e-7)
+    assert net.nodes[1].volumetric_flow == pytest.approx(-10.0, abs=1e-7)
+    if idle_branch:
+        assert net.pipelines[1].flow_rate == pytest.approx(0.0, abs=1e-7)
+
+
+def test_no_free_pressures_still_checks_reverse_flow():
+    nodes = {1: node(1, "reference", 50 * bar), 2: node(2, q=-10.0)}
+    net = Network(nodes=nodes,
+                  compressors={1: Compressor(1, nodes[1], nodes[2], compression_ratio=1.2)})
+    with pytest.raises(ReverseFlowError, match="compressor 1"):
+        solve(net, "pressure")

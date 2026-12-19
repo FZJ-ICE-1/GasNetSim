@@ -104,3 +104,25 @@ def test_invalid_compressor_file_is_refused(tmp_path, nodes, rows, header, messa
     path = write_compressors(tmp_path, *rows, header=header)
     with pytest.raises(ValueError, match=message):
         read_compressors(path, nodes)
+
+
+@pytest.mark.parametrize("row", [
+    "1;2.9;3;1.2;0.85;isentropic",
+    "1;2;3.1;1.2;0.85;isentropic",
+    "1.5;2;3;1.2;0.85;isentropic",
+    "1;2;3;NaN;0.85;isentropic",
+    "1;2;3;1.2;0;isentropic",
+    "1;2;3;1.2;1.1;isentropic",
+    "1;2;3;1.2;inf;isentropic",
+    "1;2;3;1.2;NaN;isentropic",
+])
+def test_invalid_numeric_compressor_fields(tmp_path, nodes, row):
+    with pytest.raises(ValueError, match=r"compressors\.csv, line 2"):
+        read_compressors(write_compressors(tmp_path, row), nodes)
+
+
+def test_integral_decimal_ids_and_blank_defaults(tmp_path, nodes):
+    path = write_compressors(tmp_path, "1.0;2.0;3.0;;;")
+    c = read_compressors(path, nodes)[1]
+    assert (c.inlet_index, c.outlet_index) == (2, 3)
+    assert (c.compression_ratio, c.efficiency) == (1.1, 0.85)
