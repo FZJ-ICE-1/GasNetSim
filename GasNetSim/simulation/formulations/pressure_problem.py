@@ -3,7 +3,9 @@ import logging
 
 from .base_problem import Problem
 from .composition_tracker import CompositionTracker, snapshot_batch_state
+from .compressor_groups import CompressorPressureGroups
 from GasNetSim.simulation.convergence import nodal_balance_residual
+from GasNetSim.components.compressor import Compressor
 from GasNetSim.components.pipeline import Pipeline
 from GasNetSim.components.utils.cuda_support import list_to_array
 
@@ -34,18 +36,24 @@ class PressureProblem(Problem):
     --------------
     Junction node pressures (Pa), in simulation-index order, excluding
     non-junction (reference / shortpipe-inlet) nodes whose pressures are fixed.
+    With compressors, one anchor pressure per group of nodes linked by
+    compressor ratios instead (see compressor_groups), so that
+    p_outlet = r * p_inlet holds exactly at every iterate.
 
     Residual F(x)
     -------------
     Nodal flow balance at each junction node:
         F_i = f_target_i - sum_j Q_ij(p)
     where Q_ij is the flow from node i to node j computed from the current
-    pressure state.
+    pressure state. With compressors, the balances of each compressor group
+    are summed: the compressor flows cancel in the sum, and are recovered from
+    the individual balances (_update_compressor_flows).
 
     Jacobian J(x)
     -------------
-    ∂F/∂p, from the derivatives assembled by Pipeline/Resistance/Compressor in
-    Network.jacobian_matrix() (which returns -∂F/∂p). Friction factor,
+    ∂F/∂p, from the derivatives assembled by Pipeline/Resistance in
+    Network.jacobian_matrix() (which returns -∂F/∂p); with compressors, S J T
+    (summed group rows, anchor columns). Friction factor,
     compressibility and composition are held fixed, so J is exact only for
     the pipe law and slope correction (a modified Newton iteration).
 
@@ -120,6 +128,12 @@ class PressureProblem(Problem):
             self._junction_sim_indices = [
                 i for i in self._junction_sim_indices if i not in dead_sim
             ]
+
+        # Pressures linked by compressor ratios (None without compressors).
+        self._groups = self._build_pressure_groups()
+        if self._groups is not None and not self._compressor_flows_are_unknowns():
+            self._group_sum = self._groups.row_sum_matrix(self._junction_sim_indices)
+            self._group_expand = self._groups.expansion_matrix(self._junction_sim_indices)
 
         # Internal state updated during iterations
         self._f_target = None
@@ -206,11 +220,11 @@ class PressureProblem(Problem):
 
         # Update all node pressures
         # (Idle dead ends keep the pressure _settle_state reconstructed.)
+        p_full = self._x_to_full_p(x)
         for node_id in network.nodes:
             if node_id not in self._non_junction_ids and node_id not in self._dead_end_ids:
                 sim_idx = network.node_id_to_simulation_node_index(node_id)
-                k = self._junction_sim_indices.index(sim_idx)
-                network.nodes[node_id].pressure = x[k]
+                network.nodes[node_id].pressure = p_full[sim_idx]
 
         # Recompute flow matrix to get supply/demand at non-junction nodes
         _, f_mat = network.jacobian_matrix(
@@ -286,6 +300,8 @@ class PressureProblem(Problem):
         )
         if self._dead_end_ids:
             j_mat = self._eliminate_dead_ends(j_mat)
+        if self._groups is not None:
+            residual, j_mat = self._reduce_to_groups(residual, j_mat)
 
         # Network.jacobian_matrix assembles -dF/dp (the derivative of the
         # nodal outflow); Problem.jacobian returns dF/dx.
@@ -331,7 +347,6 @@ class PressureProblem(Problem):
             self._restore_start_compositions()
         self._update_gas_state(p_full)
         p_full = self._settle_dead_end_pressures(p_full)
-        p_full = self._apply_compressors(p_full)
         for _ in range(STATE_MAX_ITER):
             self._settle_flows()
             if not self.run_composition_tracking:
@@ -370,26 +385,6 @@ class PressureProblem(Problem):
         )
         self._assign_connection_gas()
 
-    def _apply_compressors(self, p_full):
-        """Compressor flows and outlet pressures (Network.update_compressor_parameters).
-
-        The compressor model sets each compressor's flow from the balances of
-        its end nodes, with the pipe flows at the pressures in x, and then sets
-        the outlet pressure to ratio * inlet pressure. The outlet pressure in x
-        therefore enters F only through the compressor flow. This is applied
-        once per evaluation, with settled pipe flows, so that it is a function
-        of x. Returns the pressures after the constraint.
-        """
-        network = self.network
-        if network.compressors is None:
-            return p_full
-        self._settle_flows()
-        network.update_compressor_parameters()
-        return np.array([
-            network.nodes[network.simulation_node_index_to_node_id(i)].pressure
-            for i in range(network.get_simulation_node_count())
-        ], dtype=float)
-
     def _assign_connection_gas(self) -> None:
         network = self.network
         if network.pipelines is not None:
@@ -397,7 +392,8 @@ class PressureProblem(Problem):
         if network.resistances is not None:
             network.update_resistance_parameters()
         if network.compressors is not None:
-            # Gas only; compressor flows and pressures: _apply_compressors.
+            # Gas only: compressor flows are set by the formulation
+            # (_update_compressor_flows here, unknowns in PressureFlowProblem).
             for compressor in network.compressors.values():
                 compressor.inlet = network.nodes[compressor.inlet_index]
                 compressor.outlet = network.nodes[compressor.outlet_index]
@@ -422,6 +418,7 @@ class PressureProblem(Problem):
                     pipeline.calculate_stable_flow_rate()
             network.update_connection_flow_rate()
             self._stop_dead_end_flows()
+            self._update_compressor_flows()
             self._assign_connection_gas()
             if self._flow_directions() == directions:
                 return
@@ -457,6 +454,58 @@ class PressureProblem(Problem):
             ],
             use_cuda=self.use_cuda,
         )
+
+    # ------------------------------------------------------------------
+    # Compressors
+    # ------------------------------------------------------------------
+
+    def _build_pressure_groups(self):
+        """Compressor pressure groups, or None for a network without
+        compressors (the unknowns are then the junction pressures)."""
+        groups = CompressorPressureGroups(
+            self.network, self._non_junction_ids, self._junction_sim_indices
+        )
+        return groups if groups.has_compressors else None
+
+    def _compressor_flows_are_unknowns(self) -> bool:
+        """True where compressor flows are unknowns (PressureFlowProblem);
+        here they are eliminated by summing the group balances."""
+        return False
+
+    def _reduce_to_groups(self, residual, j_mat):
+        """Sum the balances of each compressor group (rows) and express the
+        pressures through the group anchors (columns): S F and S J T."""
+        s, t = self._group_sum, self._group_expand
+        if self.use_cuda:
+            import cupy as cp
+            s, t = cp.asarray(s), cp.asarray(t)
+        elif self.sparse_matrix:
+            from scipy import sparse
+            s, t = sparse.csr_matrix(s), sparse.csr_matrix(t)
+            return s @ residual, (s @ sparse.csr_matrix(j_mat) @ t).tocsr()
+        return s @ residual, s @ j_mat @ t
+
+    def _update_compressor_flows(self) -> None:
+        """Compressor flows from the nodal balances, with the flows of all
+        other connections as they are (see CompressorPressureGroups)."""
+        groups = self._groups
+        if groups is None or self._compressor_flows_are_unknowns():
+            return
+        network = self.network
+        index = network.node_id_to_simulation_node_index
+        imbalance = np.array(
+            [float(v) for v in self._nodal_flow_targets()], dtype=float
+        )
+        for connection in network.connections.values():
+            if type(connection) is Compressor:
+                continue
+            rate = float(connection.flow_rate or 0.0)
+            imbalance[index(connection.inlet_index)] += rate
+            imbalance[index(connection.outlet_index)] -= rate
+        flows = groups.compressor_flows(imbalance, self._junction_sim_indices)
+        for compressor, q in zip(groups.compressors, flows):
+            compressor.flow_rate = float(q)
+            compressor.mass_flow_rate = compressor.calc_gas_mass_flow()
 
     def _find_idle_dead_ends(self) -> list:
         """Junctions on branches that carry no flow: a junction without demand
@@ -543,7 +592,10 @@ class PressureProblem(Problem):
             pipe.flow_velocity = 0.0
 
     def _full_p_to_x(self, p_full) -> np.ndarray:
-        """Extract junction pressures from the full pressure vector."""
+        """Extract junction pressures (or group anchors) from the full
+        pressure vector."""
+        if self._groups is not None:
+            return self._groups.anchors(p_full)
         return np.array([p_full[i] for i in self._junction_sim_indices])
 
     def _x_to_full_p(self, x: np.ndarray) -> np.ndarray:
@@ -551,12 +603,17 @@ class PressureProblem(Problem):
         network = self.network
         n = network.get_simulation_node_count()
         p_full = np.zeros(n)
-        for k, sim_idx in enumerate(self._junction_sim_indices):
-            p_full[sim_idx] = x[k]
+        if self._groups is None:
+            for k, sim_idx in enumerate(self._junction_sim_indices):
+                p_full[sim_idx] = x[k]
         # Fixed pressures for non-junction nodes
         for node_id in self._non_junction_ids:
             sim_idx = network.node_id_to_simulation_node_index(node_id)
             p_full[sim_idx] = network.nodes[node_id].pressure
+        if self._groups is not None:
+            # Junctions from their group's anchor, or from the fixed node
+            # their group follows.
+            self._groups.expand(x, p_full)
         # Idle dead ends start from their neighbour's pressure; the elevation
         # term is added once the gas state is known (_settle_state).
         index = network.node_id_to_simulation_node_index

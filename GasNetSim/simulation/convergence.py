@@ -46,6 +46,21 @@ def nonpositive_pressure_nodes(network):
     ]
 
 
+def reverse_flow_compressors(network, tol):
+    """Ids of compressors whose flow runs from outlet to inlet by more than
+    ``tol`` (sm3/s).
+
+    A compressor raises the pressure in its own direction only; gas cannot
+    pass it backwards. A solution that needs reverse flow (e.g. supply only
+    downstream of the compressor) is not a valid operating point.
+    """
+    compressors = getattr(network, "compressors", None) or {}
+    return [
+        compressor_id for compressor_id, compressor in compressors.items()
+        if compressor.flow_rate is not None and compressor.flow_rate < -tol
+    ]
+
+
 MIXING_TOLERANCE = 1e-6  # mole fraction
 MIXING_MIN_FLOW = 1e-6  # sm3/s; smaller flows carry no composition
 

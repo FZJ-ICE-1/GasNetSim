@@ -12,6 +12,7 @@ from GasNetSim.simulation.solvers import NewtonRaphsonSolver
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 IRISH13 = EXAMPLES / "Irish13"
 MINIMAL_COMPRESSOR = EXAMPLES / "minimal_network_with_compressor"
+IRISH13_SHORTPIPES = EXAMPLES / "Irish13_h2_injections"
 
 
 @pytest.fixture(scope="module")
@@ -90,7 +91,7 @@ def test_default_formulation_is_pressure_flow(irish13):
 
 
 def test_default_falls_back_to_pressure_where_unsupported():
-    network = gns.create_network_from_folder(MINIMAL_COMPRESSOR)
+    network = gns.create_network_from_folder(IRISH13_SHORTPIPES)
     assert PressureFlowProblem.unsupported_reason(network) is not None
     default = copy.deepcopy(network)
     default.simulation(tol=1e-4)
@@ -98,8 +99,19 @@ def test_default_falls_back_to_pressure_where_unsupported():
     nodal.simulation(tol=1e-4, formulation="pressure")
     for i in default.nodes:
         assert default.nodes[i].pressure == nodal.nodes[i].pressure
-    with pytest.raises(NotImplementedError, match="pipelines only"):
+    with pytest.raises(NotImplementedError, match="pipelines and compressors only"):
         copy.deepcopy(network).simulation(tol=1e-4, formulation="pressure_flow")
+
+
+def test_default_uses_pressure_flow_with_compressors():
+    network = gns.create_network_from_folder(MINIMAL_COMPRESSOR)
+    assert PressureFlowProblem.unsupported_reason(network) is None
+    default = copy.deepcopy(network)
+    default.simulation(tol=1e-4)
+    mixed = copy.deepcopy(network)
+    mixed.simulation(tol=1e-4, formulation="pressure_flow")
+    for i in default.nodes:
+        assert default.nodes[i].pressure == mixed.nodes[i].pressure
 
 
 def test_batch_tracking_uses_the_velocity_of_the_iterate(irish13):

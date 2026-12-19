@@ -9,8 +9,11 @@
 import logging
 from .node import *
 
-class ReverseFlowError(Exception):
-    """Exception raised when reverse flow is detected in the compressor."""
+class ReverseFlowError(RuntimeError):
+    """A solution needs gas to flow backwards through a compressor.
+
+    A RuntimeError, like the other rejected solves, so that a time series
+    records the step as failed."""
     pass
 
 
@@ -60,17 +63,6 @@ class Compressor:
         # Gas composition tracking (for compatibility with Pipeline interface)
         self.outflow_composition = inlet.gas_mixture.eos_composition if hasattr(inlet.gas_mixture, 'eos_composition') else None
 
-    def update_flow_rate(self, total_flow_in, total_flow_out, inlet_node_demand, outlet_node_demand):
-        """Update compressor flow rate based on mass balance."""
-        # Compressor flow = average of inlet and outlet flow balances
-        self.flow_rate = (total_flow_in - inlet_node_demand + total_flow_out + outlet_node_demand) / 2
-            
-        # Convert to mass flow rate
-        std_density = self.gas_mixture.standard_density if hasattr(self.gas_mixture, 'standard_density') else 0.8  # kg/sm3
-        self.mass_flow_rate = self.flow_rate * std_density
-
-        # Pressure constraint is handled in network.update_compressor_parameters()
-
     def calculate_power(self):
         """
         Calculate the power consumption of the compressor.
@@ -110,29 +102,6 @@ class Compressor:
         """Return the calculated flow rate."""
         return self.flow_rate if self.flow_rate is not None else 0.0
 
-
-    def calculate_incoming_flows_and_derivatives(self, pipelines):
-        """Calculate total flows and derivatives from connected pipelines."""
-        total_flow_in = 0.0
-        total_derivative_in = 0.0
-        total_flow_out = 0.0
-        total_derivative_out = 0.0
-
-        for pipeline in pipelines:
-            if pipeline.outlet == self.inlet:
-                # Pipeline flowing into compressor inlet
-                flow = pipeline.calc_flow_rate()
-                derivative = pipeline.flow_rate_first_order_derivative(is_inlet=False)
-                total_flow_in += flow
-                total_derivative_in += derivative
-            elif pipeline.inlet == self.outlet:
-                # Pipeline flowing out of compressor outlet
-                flow = pipeline.calc_flow_rate()
-                derivative = pipeline.flow_rate_first_order_derivative(is_inlet=True)
-                total_flow_out += flow
-                total_derivative_out += derivative
-
-        return total_flow_in, total_derivative_in, total_flow_out, total_derivative_out
 
     def calculate_stable_flow_rate(self, tol=0.001):
         """

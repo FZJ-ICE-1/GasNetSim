@@ -793,15 +793,11 @@ class Network:
 
             if type(connection) is not ShortPipe:
                 if type(connection) is Compressor:
-                    # Use the proper derivatives from compressor class
-                    total_flow_in, total_derivative_in, total_flow_out, total_derivative_out = connection.calculate_incoming_flows_and_derivatives(
-                        self.pipelines.values()
-                    )
-        
-                    jacobian_mat[i][i] += total_derivative_in
-                    jacobian_mat[j][j] += total_derivative_out
-                    jacobian_mat[i][j] -= total_derivative_in
-                    jacobian_mat[j][i] -= total_derivative_out
+                    # A compressor flow does not depend on the pressures: it
+                    # adds no derivative. The formulations link its end
+                    # pressures through the compression ratio and find its
+                    # flow from the nodal balances (see compressor_groups).
+                    pass
                 else:
                     # Standard pipeline/resistance handling
 
@@ -946,26 +942,17 @@ class Network:
             r.update_gas_mixture()
 
     def update_compressor_parameters(self):
-        """Update compressor parameters and calculate flow rates."""
+        """Refresh the compressors' end nodes and the gas they carry.
+
+        Compressor flows and the pressure ratio are part of the solve (see
+        GasNetSim.simulation.formulations.compressor_groups): this does not
+        change them, nor any nodal pressure.
+        """
         if self.compressors is not None:
-            for index, compressor in self.compressors.items():
+            for compressor in self.compressors.values():
                 compressor.inlet = self.nodes[compressor.inlet_index]
                 compressor.outlet = self.nodes[compressor.outlet_index]
                 compressor.update_gas_mixture()
-                
-                # Calculate compressor flow rates from connected pipelines
-                if self.pipelines is not None:
-                    total_flow_in, total_derivative_in, total_flow_out, total_derivative_out = \
-                        compressor.calculate_incoming_flows_and_derivatives(self.pipelines.values())
-                    
-                    # Fix sign convention: node demands should be positive for consumption
-                    inlet_node_demand = compressor.inlet.volumetric_flow if compressor.inlet.volumetric_flow is not None else 0.0
-                    outlet_node_demand = compressor.outlet.volumetric_flow if compressor.outlet.volumetric_flow is not None else 0.0
-                    
-                    compressor.update_flow_rate(total_flow_in, total_flow_out, inlet_node_demand, outlet_node_demand)
-                    
-                    # Enforce compressor pressure constraint
-                    self.nodes[compressor.outlet_index].pressure = self.nodes[compressor.inlet_index].pressure * compressor.compression_ratio
 
     def update_connection_flow_rate(self):
         for connection in self.connections.values():

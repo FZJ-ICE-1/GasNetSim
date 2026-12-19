@@ -366,7 +366,9 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
 
         p_outlet = p_inlet * (1 - max_pressure_drop * (res / max_res))
 
-    Shortpipes (zero resistance) get no pressure drop. Iteration continues
+    Shortpipes (zero resistance) get no pressure drop. A compressor carries a
+    pressure across with its ratio (p_outlet = r * p_inlet), so that nodes
+    reached only through compressors are initialized too. Iteration continues
     until no pressure value changes (converged assignment).
 
     Args:
@@ -419,7 +421,23 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
                 pressure_init[j] = pressure_init[i] * (1 - drop)
             elif pressure_init[i] is None and pressure_init[j] is not None:
                 pressure_init[i] = pressure_init[j] / (1 - drop) if drop < 1 else pressure_init[j]
+        for compressor in (network.compressors or {}).values():
+            i = network.node_id_to_simulation_node_index(compressor.inlet_index)
+            j = network.node_id_to_simulation_node_index(compressor.outlet_index)
+            if pressure_init[j] is None and pressure_init[i] is not None:
+                pressure_init[j] = pressure_init[i] * compressor.compression_ratio
+            elif pressure_init[i] is None and pressure_init[j] is not None:
+                pressure_init[i] = pressure_init[j] / compressor.compression_ratio
 
+    unreached = [
+        network.simulation_node_index_to_node_id(k)
+        for k, p in enumerate(pressure_init) if p is None
+    ]
+    if unreached:
+        raise ValueError(
+            f"No connection path from a node with known pressure to node(s) "
+            f"{sorted(unreached)[:10]}; they cannot be initialized."
+        )
     return pressure_init
 
 
