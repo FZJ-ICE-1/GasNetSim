@@ -371,6 +371,13 @@ def resistance_weighted_initialization(network, max_pressure_drop: float = 0.5):
     reached only through compressors are initialized too. Iteration continues
     until no pressure value changes (converged assignment).
 
+    The drop applies per connection and compounds along a path: on a chain of
+    35 equal pipes in series (with or without compressors between them) the
+    last node starts at about 1e-4 Pa, and Newton needs about 50 (nodal) or
+    105 (pressure-flow) iterations, beyond the default ``max_iter=100``. A
+    smaller ``max_pressure_drop`` (e.g. 0.02, through ``initialization_kwargs``)
+    starts such chains near their solution (13-18 iterations).
+
     Args:
         network: Network object
         max_pressure_drop: Maximum fractional pressure drop applied to the
