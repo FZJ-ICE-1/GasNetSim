@@ -230,11 +230,7 @@ class PressureProblem(Problem):
         _, f_mat = network.jacobian_matrix(
             use_cuda=self.use_cuda, sparse_matrix=self.sparse_matrix
         )
-        if self.use_cuda:
-            import cupy as cp
-            nodal_flow = cp.sum(f_mat, axis=1)
-        else:
-            nodal_flow = np.sum(f_mat, axis=1)
+        nodal_flow = self._row_sums(f_mat)
 
         for node_id in self._non_junction_ids:
             sim_idx = network.node_id_to_simulation_node_index(node_id)
@@ -268,11 +264,7 @@ class PressureProblem(Problem):
         j_mat, f_mat = network.jacobian_matrix(
             use_cuda=self.use_cuda, sparse_matrix=self.sparse_matrix
         )
-        if self.use_cuda:
-            import cupy as cp
-            nodal_flow = cp.sum(f_mat, axis=1)
-        else:
-            nodal_flow = np.sum(f_mat, axis=1)
+        nodal_flow = self._row_sums(f_mat)
         # jacobian_matrix recomputes every connection flow from the pressures;
         # an idle dead-end pipe carries none (its round-off-level flow at the
         # reconstructed pressure is not part of the balance).
@@ -310,6 +302,16 @@ class PressureProblem(Problem):
         self._cache_J = -j_mat
 
         return residual, self._cache_J
+
+    def _row_sums(self, f_mat):
+        """Net outflow of each node: the row sums of the flow matrix, as a
+        flat array (a SciPy sparse sum is an n x 1 matrix)."""
+        if self.use_cuda:
+            import cupy as cp
+            return cp.sum(f_mat, axis=1)
+        if self.sparse_matrix:
+            return np.asarray(f_mat.sum(axis=1)).ravel()
+        return np.sum(f_mat, axis=1)
 
     def _eliminate_dead_ends(self, j_mat):
         """Jacobian with respect to the kept junction pressures, the dead-end

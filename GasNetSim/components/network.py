@@ -52,6 +52,46 @@ FORMULATIONS = ("pressure", "pressure_flow")
 COUPLING_STRATEGIES = ("direct", "staggered", "outer_picard")
 
 
+def _symmetric_matrix(n, entries, use_cuda=False, sparse_matrix=False):
+    """n x n matrix with m[i, j] = m[j, i] = value for each (i, j, value).
+
+    A later entry for the same pair of nodes replaces an earlier one. On the
+    CPU, sparse_matrix gives a SciPy CSR matrix.
+    """
+    values = {}
+    for i, j, value in entries:
+        values[i, j] = values[j, i] = value
+    if sparse_matrix and not use_cuda:
+        rows = np.array([i for i, _ in values], dtype=int)
+        cols = np.array([j for _, j in values], dtype=int)
+        data = np.array(list(values.values()), dtype=float)
+        return sparse.csr_matrix((data, (rows, cols)), shape=(n, n))
+    matrix = create_matrix_of_zeros(n, use_cuda=use_cuda, sparse_matrix=sparse_matrix)
+    for (i, j), value in values.items():
+        matrix[i, j] = value
+    return matrix
+
+
+def _summed_matrix(n, rows, cols, values, use_cuda=False, sparse_matrix=False):
+    """n x n matrix with the values summed into m[row, col].
+
+    On the CPU, sparse_matrix gives a SciPy CSR matrix, assembled once from
+    the entries (duplicate entries are summed).
+    """
+    if sparse_matrix and not use_cuda:
+        return sparse.csr_matrix(
+            (
+                np.array(values, dtype=float),
+                (np.array(rows, dtype=int), np.array(cols, dtype=int)),
+            ),
+            shape=(n, n),
+        )
+    matrix = create_matrix_of_zeros(n, use_cuda=use_cuda, sparse_matrix=sparse_matrix)
+    for i, j, value in zip(rows, cols, values):
+        matrix[i, j] += value
+    return matrix
+
+
 def check_simulation_options(
     tracking_method="simple_mixing",
     coupling_strategy="direct",
@@ -391,15 +431,16 @@ class Network:
         return None
 
     def mapping_of_connections(self, use_cuda=False, sparse_matrix=False):
-        n_nodes = self.get_simulation_node_count()
-        mapping = create_matrix_of_zeros(
-            n_nodes, use_cuda=use_cuda, sparse_matrix=sparse_matrix
+        index = self.node_id_to_simulation_node_index
+        return _symmetric_matrix(
+            self.get_simulation_node_count(),
+            (
+                (index(c.inlet_index), index(c.outlet_index), i_connection)
+                for i_connection, c in self.connections.items()
+            ),
+            use_cuda=use_cuda,
+            sparse_matrix=sparse_matrix,
         )
-        for i_connection, connection in self.connections.items():
-            i = self.node_id_to_simulation_node_index(connection.inlet_index)
-            j = self.node_id_to_simulation_node_index(connection.outlet_index)
-            mapping[i][j] = mapping[j][i] = i_connection
-        return mapping
 
     def find_reference_nodes(self) -> list:
         """
@@ -478,71 +519,31 @@ class Network:
     #     return None
 
     def create_connection_matrix(self, use_cuda=False, sparse_matrix=False):
-        n_nodes = self.get_simulation_node_count()
-        pipelines = self.pipelines
-        compressors = self.compressors
-        # Both resistance laws represent a type-3 connection.
-        resistances = [*(self.resistances or {}).values(), *(self.linear_resistances or {}).values()]
-        shortpipes = self.shortpipes
-        if sparse_matrix:
-            row_ind = list()
-            col_ind = list()
-            data = list()
+        """Symmetric matrix of the connection type between two nodes.
 
-        # Build a matrix to show the connection between nodes
-        connection = create_matrix_of_zeros(
-            n_nodes, use_cuda=use_cuda, sparse_matrix=sparse_matrix
+        1 pipeline, 2 compressor, 3 resistance (either law), 4 short pipe and
+        0 no connection; with several connections between two nodes the
+        later type in this order is kept.
+        """
+        index = self.node_id_to_simulation_node_index
+        groups = (
+            (1, self.pipelines),
+            (2, self.compressors),
+            # Both resistance laws represent a type-3 connection.
+            (3, self.resistances),
+            (3, self.linear_resistances),
+            (4, self.shortpipes),
         )
-
-        if pipelines is not None:
-            for pipe in pipelines.values():
-                i = self.node_id_to_simulation_node_index(pipe.inlet_index)
-                j = self.node_id_to_simulation_node_index(pipe.outlet_index)
-                if sparse_matrix:
-                    row_ind.append(i)
-                    col_ind.append(j)
-                    data.append(1)
-                else:
-                    connection[i][j] = 1
-                    connection[j][i] = 1
-
-        if compressors is not None:
-            for compressor in compressors.values():
-                i = self.node_id_to_simulation_node_index(compressor.inlet_index)
-                j = self.node_id_to_simulation_node_index(compressor.outlet_index)
-                if sparse_matrix:
-                    row_ind.append(i)
-                    col_ind.append(j)
-                    data.append(2)
-                else:
-                    connection[i][j] = 2
-                    connection[j][i] = 2
-
-        if resistances:
-            for resistance in resistances:
-                i = self.node_id_to_simulation_node_index(resistance.inlet_index)
-                j = self.node_id_to_simulation_node_index(resistance.outlet_index)
-                if sparse_matrix:
-                    row_ind.append(i)
-                    col_ind.append(j)
-                    data.append(3)
-                else:
-                    connection[i][j] = 3
-                    connection[j][i] = 3
-
-        if shortpipes is not None:
-            for sp in shortpipes.values():
-                i = self.node_id_to_simulation_node_index(sp.inlet_index)
-                j = self.node_id_to_simulation_node_index(sp.outlet_index)
-                if sparse_matrix:
-                    row_ind.append(i)
-                    col_ind.append(j)
-                    data.append(4)
-                else:
-                    connection[i][j] = 4
-                    connection[j][i] = 4
-
-        return connection
+        return _symmetric_matrix(
+            self.get_simulation_node_count(),
+            (
+                (index(c.inlet_index), index(c.outlet_index), kind)
+                for kind, components in groups
+                for c in (components or {}).values()
+            ),
+            use_cuda=use_cuda,
+            sparse_matrix=sparse_matrix,
+        )
 
     def pressure_initialization(self):
         if self.initialization_strategy not in INITIALIZATION_STRATEGIES:
@@ -776,12 +777,14 @@ class Network:
 
         n_junction_nodes = len(self.junction_nodes)
 
-        jacobian_mat = create_matrix_of_zeros(
-            n_nodes, use_cuda=use_cuda, sparse_matrix=sparse_matrix
-        )
-        flow_mat = create_matrix_of_zeros(
-            n_nodes, use_cuda=use_cuda, sparse_matrix=sparse_matrix
-        )
+        # Entries (row, column, value), summed into the matrices at the end.
+        jac_rows, jac_cols, jac_values = [], [], []
+        flow_rows, flow_cols, flow_values = [], [], []
+
+        def add_derivative(row, col, value):
+            jac_rows.append(row)
+            jac_cols.append(col)
+            jac_values.append(value)
 
         for connection in connections.values():
             i = self.node_id_to_simulation_node_index(connection.inlet_index)
@@ -789,8 +792,9 @@ class Network:
 
             connection.calculate_stable_flow_rate()
 
-            flow_mat[i][j] -= connection.flow_rate
-            flow_mat[j][i] += connection.flow_rate
+            flow_rows += [i, j]
+            flow_cols += [j, i]
+            flow_values += [-connection.flow_rate, connection.flow_rate]
 
             if type(connection) is not ShortPipe:
                 if type(connection) is Compressor:
@@ -803,21 +807,29 @@ class Network:
                     # Standard pipeline/resistance handling
 
                     if i not in non_junction_nodes_sim_indices and j not in non_junction_nodes_sim_indices:
-                        jacobian_mat[i][j] += connection.flow_rate_first_order_derivative(
+                        add_derivative(i, j, connection.flow_rate_first_order_derivative(
                             is_inlet=False
-                        )
-                        jacobian_mat[j][i] += connection.flow_rate_first_order_derivative(
+                        ))
+                        add_derivative(j, i, connection.flow_rate_first_order_derivative(
                             is_inlet=True
-                        )
+                        ))
                     if i not in non_junction_nodes_sim_indices:
-                        jacobian_mat[i][i] += -connection.flow_rate_first_order_derivative(
+                        add_derivative(i, i, -connection.flow_rate_first_order_derivative(
                             is_inlet=True
-                        )
+                        ))
                     if j not in non_junction_nodes_sim_indices:
-                        jacobian_mat[j][j] += -connection.flow_rate_first_order_derivative(
+                        add_derivative(j, j, -connection.flow_rate_first_order_derivative(
                             is_inlet=False
-                        )
+                        ))
 
+        jacobian_mat = _summed_matrix(
+            n_nodes, jac_rows, jac_cols, jac_values,
+            use_cuda=use_cuda, sparse_matrix=sparse_matrix,
+        )
+        flow_mat = _summed_matrix(
+            n_nodes, flow_rows, flow_cols, flow_values,
+            use_cuda=use_cuda, sparse_matrix=sparse_matrix,
+        )
         jacobian_mat = delete_matrix_rows_and_columns(jacobian_mat, non_junction_nodes_sim_indices)
         # flow_mat = delete_matrix_rows_and_columns(flow_mat, non_junction_nodes_dense)
 
