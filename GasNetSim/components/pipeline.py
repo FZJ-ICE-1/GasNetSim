@@ -24,9 +24,10 @@ from GasNetSim.components.gas_mixture.eos.gerg2008_constants import RGERG
 
 # Low-flow regularisation of the pipe law, see Pipeline.calc_flow_rate().
 # Q = c * d / (d^2 + delta^2)^(1/4) with d = p1^2 - p2^2 - S equals the usual
-# c * sign(d) * sqrt(|d|) to within delta^2 / (4 d^2) once |d| >> delta, but has a
-# finite slope at zero flow. The largest flow difference, about 0.16 c sqrt(delta),
-# occurs near d = delta.
+# c * sign(d) * sqrt(|d|) to within a relative error of delta^2 / (4 d^2)
+# for d != 0 and has a finite slope at zero flow. With x = |d| / delta,
+# the absolute flow difference divided by c sqrt(delta) is
+# sqrt(x) - x / (1 + x^2)^(1/4), which peaks at about 0.25438 for x = 0.27945.
 #
 # delta = ZERO_FLOW_SMOOTHING_RELATIVE * p_ref^2, with p_ref the network's
 # largest reference pressure (Network.apply_zero_flow_smoothing). Since
