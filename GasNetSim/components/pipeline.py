@@ -84,6 +84,7 @@ class Pipeline:
         :param efficiency: Pipe transmission efficiency, default 0.85 (normal conditioned)
         :param ambient_temp: Pipe surrounding temperature [K]
         :param ambient_pressure: Pipe surrounding temperature [Pa]
+        :param heat_transfer_coefficient: Overall heat transfer coefficient [W/(m² K)]
         """
         self.pipeline_index = pipeline_index
         self.inlet = inlet
@@ -95,6 +96,7 @@ class Pipeline:
         self.efficiency = efficiency
         self.ambient_temp = ambient_temp
         self.ambient_pressure = ambient_pressure
+        self.heat_transfer_coefficient = heat_transfer_coefficient
         self.flow_rate = None
         self.mass_flow_rate = None
         self.flow_velocity = self.calc_flow_velocity()
@@ -513,41 +515,48 @@ class Pipeline:
         return q * gas_standard_rho
 
     def calc_pipe_outlet_temp(self):
+        """Return the discharge temperature [K] in the actual flow direction.
+
+        At zero flow, return the surrounding temperature.
         """
-        Calculate pipe outlet temperature based on the physical law of flow temperature loss
-        :return: Pipe outlet temperature
-        """
-        qm = abs(self.calc_gas_mass_flow()) / self.conversion_factor
-        friction = self.calculate_pipe_friction_factor()
-        if (
-            qm is not None
-            and friction is not None
-            and self.gas_mixture.heat_capacity_constant_pressure is not None
-        ):
-            beta = calculate_beta_coefficient(
-                ul=3.69,
-                qm=qm,
-                cp=self.gas_mixture.heat_capacity_constant_pressure,
-                D=self.diameter,
-            )
-            gamma = calculate_gamma_coefficient(
-                mu_jt=self.gas_mixture.joule_thomson_coefficient,
-                Z=self.gas_mixture.compressibility,
-                R_specific=self.gas_mixture.R_specific,
-                f=friction,
-                qm=qm,
-                p_avg=self.calc_average_pressure(),
-                D=self.diameter,
-            )
-            return calculate_pipeline_outlet_temperature(
-                beta=beta,
-                gamma=gamma,
-                Ts=self.ambient_temp,
-                L=self.length,
-                T1=self.inlet.temperature,
-            )
-        else:
+        drive = calculate_energy_difference(
+            self.inlet.pressure, self.outlet.pressure, self.calc_pipe_slope_correction()
+        )
+        if drive == 0:
+            self.flow_rate = 0.0
             return self.ambient_temp
+
+        # Select the gas before evaluating flow so the calculation also works
+        # on a standalone pipe whose stored gas has yet to follow the flow.
+        upstream = self.inlet if drive > 0 else self.outlet
+        gas = upstream.gas_mixture
+        self.gas_mixture = gas
+        flow = self.calc_flow_rate()
+        if flow == 0:
+            return self.ambient_temp
+
+        qm = abs(flow / self.conversion_factor) * gas.standard_density
+        friction = self.calculate_pipe_friction_factor()
+        cp = gas.heat_capacity_constant_pressure
+        if friction is None or cp is None:
+            return self.ambient_temp
+
+        beta = calculate_beta_coefficient(
+            ul=self.heat_transfer_coefficient, qm=qm, cp=cp, D=self.diameter
+        )
+        gamma = calculate_gamma_coefficient(
+            mu_jt=gas.joule_thomson_coefficient,
+            Z=gas.compressibility,
+            R_specific=gas.R_specific,
+            f=friction,
+            qm=qm,
+            p_avg=self.calc_average_pressure(),
+            D=self.diameter,
+        )
+        return calculate_pipeline_outlet_temperature(
+            beta=beta, gamma=gamma, Ts=self.ambient_temp, L=self.length,
+            T1=upstream.temperature,
+        )
 
     def get_mole_fraction(self):
         """

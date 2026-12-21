@@ -12,6 +12,8 @@ from numpy.testing import assert_almost_equal
 from scipy.constants import bar
 from tqdm import tqdm
 
+from GasNetSim.components.node import Node
+from GasNetSim.components.pipeline import Pipeline
 from GasNetSim.components.gas_mixture import calculate_gas_mixture
 from GasNetSim.components.utils.pipeline_function.outlet_temperature import *
 
@@ -143,6 +145,90 @@ def _integrate_outlet_temperature(beta, gamma, Ts, L, T1):
         lambda x, T: -beta * (T - Ts) - gamma * T, (0.0, L), [T1], rtol=1e-11, atol=1e-11
     )
     return solution.y[0, -1]
+
+
+def _outlet_temperature_pipe(inlet, outlet, **kwargs):
+    return Pipeline(
+        1, inlet, outlet, diameter=0.5, length=5000.0,
+        friction_factor_method="constant", constant_friction_factor=0.01,
+        **kwargs,
+    )
+
+
+def _outlet_temperature_endpoints(pressure_drop=bar, downstream_gas="methane"):
+    upstream = Node(
+        1, pressure_pa=50 * bar, temperature=315.0, gas_composition={"methane": 1.0}
+    )
+    downstream = Node(
+        2, pressure_pa=50 * bar - pressure_drop, temperature=295.0,
+        gas_composition={downstream_gas: 1.0},
+    )
+    return upstream, downstream
+
+
+def _integrate_pipe_temperature(pipe, upstream, flow, heat_transfer_coefficient):
+    gas = upstream.gas_mixture
+    mass_flow = abs(flow / pipe.conversion_factor) * gas.standard_density
+    beta = calculate_beta_coefficient(
+        heat_transfer_coefficient, mass_flow, gas.heat_capacity_constant_pressure,
+        pipe.diameter,
+    )
+    gamma = calculate_gamma_coefficient(
+        gas.joule_thomson_coefficient, gas.compressibility, gas.R_specific, 0.01,
+        mass_flow, pipe.calc_average_pressure(), pipe.diameter,
+    )
+    return _integrate_outlet_temperature(
+        beta, gamma, pipe.ambient_temp, pipe.length, upstream.temperature
+    )
+
+
+@pytest.mark.parametrize(
+    "downstream_gas, conversion_factor", [("methane", 1.0), ("hydrogen", 2.5)]
+)
+def test_pipe_outlet_temperature_uses_upstream_end(downstream_gas, conversion_factor):
+    upstream, downstream = _outlet_temperature_endpoints(downstream_gas=downstream_gas)
+    forward = _outlet_temperature_pipe(upstream, downstream, conversion_factor=conversion_factor)
+    reverse = _outlet_temperature_pipe(downstream, upstream, conversion_factor=conversion_factor)
+    flow = forward.calc_flow_rate()
+    expected = _integrate_pipe_temperature(forward, upstream, flow, 3.69)
+
+    assert expected == pytest.approx(308.623, abs=0.001)
+    assert forward.calc_pipe_outlet_temp() == pytest.approx(expected, abs=1e-8)
+    # A fresh reverse pipe initially holds the stored inlet's gas.
+    assert reverse.calc_pipe_outlet_temp() == pytest.approx(expected, abs=1e-8)
+    assert reverse.flow_rate == pytest.approx(-flow)
+
+
+def test_idle_pipe_outlet_temperature_is_ambient():
+    a, b = _outlet_temperature_endpoints(pressure_drop=0)
+    pipe = _outlet_temperature_pipe(b, a, ambient_temp=281.15)
+
+    assert pipe.calc_pipe_outlet_temp() == pipe.ambient_temp
+    assert pipe.flow_rate == 0.0
+
+
+def test_pipe_outlet_temperature_approaches_ambient_as_flow_vanishes():
+    temperature_differences = []
+    for pressure_drop in (bar, 0.01 * bar, 0.0001 * bar):
+        upstream, downstream = _outlet_temperature_endpoints(pressure_drop)
+        pipe = _outlet_temperature_pipe(downstream, upstream)
+        temperature_differences.append(abs(pipe.calc_pipe_outlet_temp() - pipe.ambient_temp))
+
+    first, second, third = temperature_differences
+    assert first > second > third
+    assert third < 1e-5
+
+
+@pytest.mark.parametrize("heat_transfer_coefficient", [0.0, 50.0])
+def test_pipe_outlet_temperature_uses_heat_transfer_coefficient(heat_transfer_coefficient):
+    upstream, downstream = _outlet_temperature_endpoints()
+    pipe = _outlet_temperature_pipe(
+        upstream, downstream, heat_transfer_coefficient=heat_transfer_coefficient
+    )
+    flow = pipe.calc_flow_rate()
+    expected = _integrate_pipe_temperature(pipe, upstream, flow, heat_transfer_coefficient)
+
+    assert pipe.calc_pipe_outlet_temp() == pytest.approx(expected, abs=1e-8)
 
 
 def _hydrogen_pipe_coefficients():
