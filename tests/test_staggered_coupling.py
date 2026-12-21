@@ -131,7 +131,8 @@ def test_staggered_outer_iterations_stay_bounded(h2_network, tracking_method, ca
     # did not converge in 20.
     with caplog.at_level(logging.INFO, logger="GasNetSim.simulation.strategies.staggered"):
         solve(h2_network, "staggered", tracking_method=tracking_method)
-    match = re.search(r"converges in (\d+) iteration", caplog.text)
+    # The log can also contain "Simulation converges in ..." for each inner solve.
+    match = re.search(r"Staggered coupling converges in (\d+) iteration", caplog.text)
     assert match is not None
     assert int(match.group(1)) <= 6
 
